@@ -20,11 +20,18 @@ import pathlib
 import sys
 import uuid
 
+import imagecodecs
 import numpy as np
 import ome_types
 import tifffile
 import tqdm
 import zarr
+
+# numpy dtype -> OME PixelType; only the dtypes this script writes.
+OME_PIXEL_TYPES = {
+    np.dtype('uint8'): ome_types.model.PixelType.UINT8,
+    np.dtype('uint16'): ome_types.model.PixelType.UINT16,
+}
 
 
 def format_shape(shape):
@@ -129,8 +136,10 @@ def main():
             dtype = np.dtype('uint16')
             ename = 'None'
         print(f'Output {path}: dtype={dtype} compression={compression} encoder={ename}')
-        omew = ome.model_copy()
+        iccprofile = gamma3_icc if encoder is gamma3 else None
+        omew = ome.model_copy(deep=True)
         omew.uuid = uuid.uuid4().urn
+        omew.images[0].pixels.type = OME_PIXEL_TYPES[dtype]
         description = omew.to_xml().encode()
         predictor = compression == 'adobe_deflate'
         photometric = 'minisblack'
@@ -153,6 +162,7 @@ def main():
             compressionargs=compressionargs,
             predictor=predictor,
             description=description,
+            iccprofile=iccprofile,
         )
         for level in range(1, levels):
             imgl = img[str(level)]
@@ -166,6 +176,7 @@ def main():
                 compression=compression,
                 compressionargs=compressionargs,
                 predictor=predictor,
+                iccprofile=iccprofile,
             )
         print()
 
@@ -177,6 +188,9 @@ def main():
 
     def gamma3(a):
         return lut[a]
+
+    # gamma3 stores v**(1/3); a gray TRC of gamma 3 maps it back to linear.
+    gamma3_icc = imagecodecs.cms_profile('gray', gamma=3.0)
 
     print()
     if args.enable_raw:
