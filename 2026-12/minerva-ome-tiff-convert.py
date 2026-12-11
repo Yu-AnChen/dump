@@ -12,11 +12,14 @@
 # Adapted from jmuhlich/zz_scripts minerva-ome-tiff-convert.py: gamma3 lookup
 # table, tiles read, encoded and compressed on a thread pool (output
 # pixel-identical), JPEG-XL effort 3.
+# http(s) input also needs fsspec and aiohttp:
+#   uv run --with fsspec --with aiohttp minerva-ome-tiff-convert.py URL PREFIX
 
 import argparse
 import concurrent.futures
+import io
+import json
 import os
-import pathlib
 import sys
 import uuid
 
@@ -43,12 +46,29 @@ def error(msg):
     sys.exit(1)
 
 
+# Zarr store fetching each tile of a remote series with its own request, so the
+# thread pool reads tiles in parallel; zarr 3 needs an async filesystem.
+def remote_store(series, url):
+    import fsspec
+
+    refs = io.StringIO()
+    series.aszarr().write_fsspec(refs, url=url.rsplit("/", 1)[0])
+    fs = fsspec.filesystem(
+        "reference",
+        fo=json.loads(refs.getvalue()),
+        asynchronous=True,
+        remote_protocol=url.split("://")[0],
+        remote_options={"asynchronous": True},
+    )
+    return zarr.storage.FsspecStore(fs, read_only=True)
+
+
 def main():
 
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "in_path", metavar="input.ome.tif", type=pathlib.Path,
-        help="OME-TIFF file to convert.",
+        "in_path", metavar="input.ome.tif",
+        help="OME-TIFF file or http(s) URL to convert.",
     )
     parser.add_argument(
         "out_prefix", metavar="PREFIX",
@@ -82,6 +102,10 @@ def main():
     in_path = args.in_path
     out_prefix = args.out_prefix
 
+    remote = "://" in in_path
+    if remote:
+        import fsspec
+        in_path = fsspec.open(in_path, "rb", block_size=2**20).open()
     tiff = tifffile.TiffFile(in_path)
     ome = ome_types.from_xml(tiff.ome_metadata)
     series = tiff.series[0]
@@ -89,8 +113,10 @@ def main():
     dtype = series.dtype
     if dtype != np.uint16:
         error("Only uint16 images currently supported")
-    channels = series.sizes["C"]
-    img = zarr.open(series.aszarr())
+    if series.axes not in ("CYX", "IYX"):
+        error(f"Only CYX or IYX images currently supported, got {series.axes}")
+    channels = series.shape[0]
+    img = zarr.open(remote_store(series, args.in_path) if remote else series.aszarr())
     workers = os.cpu_count()
     pool = concurrent.futures.ThreadPoolExecutor(workers)
     levels = len(img)
@@ -204,7 +230,7 @@ def main():
     if not args.no_gamma3_jxl:
         write(
             out_prefix + '-gamma3-jxl.ome.tif',
-            ('jpegxl', dict(distance=1.0, effort=3)),
+            ('jpegxl', dict(distance=0.6, effort=3)),
             gamma3,
         )
 
