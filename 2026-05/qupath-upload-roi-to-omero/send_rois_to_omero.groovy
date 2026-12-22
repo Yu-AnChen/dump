@@ -4,8 +4,8 @@
  * Sends QuPath ROIs to OMERO via ome-omero-roitool. Reverse: pull_rois_from_omero.groovy.
  *
  * HOLE_MODE picks how polygon holes (interior rings) are written (ADR-017, ADR-023):
- *   "exclude" — a separate ROI named "Exclude"; Pageant subtracts spatially contained
- *               Exclude ROIs from their enclosing ROI when computing measurements
+ *   "exclude" — a separate ROI named "Exclude"; Pageant leaves out cells whose centroid
+ *               is inside one
  *   "union"   — ".hole." polygon shapes inside the object's own ROI
  * pull_rois_from_omero.groovy reads both back into holes.
  *

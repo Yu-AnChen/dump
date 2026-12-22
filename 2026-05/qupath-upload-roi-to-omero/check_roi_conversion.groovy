@@ -68,12 +68,19 @@ Map checkPair(File xmlFile, File geojsonFile) {
     def ome = new XmlSlurper(false, false).parse(xmlFile)
 
     // ── Expected objects, grouped as the converter is documented to (ADR-020) ──
-    def expected = []      // [label, geometry]
-    def merged = []        // per-ROI polygon unions, which Exclude ROIs subtract from
-    def excludes = []
+    def expected = []      // [label, geometry, isExclude]
+    def merged = []        // per-ROI polygon unions, which polygon holes are cut from
+    def polygonHoles = []
+    // An Exclude is a polygon's hole if the push script wrote it (qupath:* pairs) for an object
+    // of another class. Any other Exclude is an object of its own (ADR-030).
+    def pushed = ome.StructuredAnnotations.MapAnnotation.findAll { a ->
+        a.Value.M.any { it.@K.text().startsWith("qupath:") } &&
+            !a.Value.M.any { it.@K.text() == "qupath:class" && it.text().equalsIgnoreCase("Exclude") }
+    }.collect { it.@ID.text() }
     int empty = 0          // stray clicks: zero-size shapes, which the converter drops
     ome.ROI.each { roi ->
         def isExclude = roi.@Name.text().equalsIgnoreCase("Exclude")
+        def isHole = isExclude && roi.AnnotationRef.any { it.@ID.text() in pushed }
         def exteriors = [], holes = []
         roi.Union.children().each { s ->
             def type = s.name()
@@ -85,40 +92,40 @@ Map checkPair(File xmlFile, File geojsonFile) {
             def g = transformed(shapeGeometry(s, type, gf), s.Transform)
             if (type != "Point" && (g.isEmpty() || g.getLength() == 0)) { empty++; return }
             if (type == "Polygon") (s.@ID.text().contains(".hole.") && !isExclude ? holes : exteriors) << g
-            else if (g.getDimension() < 2) { if (!isExclude) expected << ["${roi.@Name} ${type}", g] }
-            else if (isExclude) excludes << g
-            else merged << ["${roi.@Name} ${type}", g]
+            else if (!isHole) expected << ["${roi.@Name} ${type}", g, isExclude]
         }
         if (!exteriors) return
         def area = gf.buildGeometry(exteriors).union()
         holes.each { area = area.difference(it) }
-        if (isExclude) excludes << area else merged << ["${roi.@Name} Polygon", area]
+        if (isHole) polygonHoles << area else merged << ["${roi.@Name} Polygon", area, isExclude]
     }
     merged.each { m ->
-        excludes.each { ex -> if (m[1].covers(ex.getInteriorPoint())) m[1] = m[1].difference(ex) }
+        polygonHoles.each { if (m[1].covers(it.getInteriorPoint())) m[1] = m[1].difference(it) }
         if (!m[1].isEmpty()) expected << m
     }
 
     // ── Match against the GeoJSON features ──
-    def actual = PathIO.readObjects(geojsonFile.toPath()).collect { it.getROI().getGeometry() }
+    def actual = PathIO.readObjects(geojsonFile.toPath())
+        .collect { [geom: it.getROI().getGeometry(), isExclude: it.pathClass?.name == "Exclude"] }
     if (actual.size() != expected.size())
         details << "expected ${expected.size()} object(s), GeoJSON has ${actual.size()}"
     double worst = 0
-    expected.each { label, Geometry g ->
+    expected.each { label, Geometry g, boolean isExclude ->
         if (!actual) return
         // Pair by bounding box (cheap), then measure the outline; a wrong pair can only fail
         def box = { Geometry a -> def e = a.getEnvelopeInternal(); [e.minX, e.minY, e.maxX, e.maxY] }
         def want = box(g)
-        def best = actual.min { [want, box(it)].transpose().sum { a, b -> Math.abs(a - b) } }
+        def match = actual.min { [want, box(it.geom)].transpose().sum { a, b -> Math.abs(a - b) } }
+        def best = match.geom
+        if (match.isExclude != isExclude) details << "${label}: class Exclude is ${isExclude ? 'missing' : 'wrong'} in the GeoJSON"
         double d = DiscreteHausdorffDistance.distance(g, best, 0.05)
-        // Curves are polygonised differently here and in QuPath, and where an Exclude grazes
-        // one, a hairline sliver can sit far from any other outline. Accept a difference that
-        // is nowhere thicker than twice the tolerance; a real missing region is thicker.
+        // Large curves are polygonised up to ~2 px apart here and in QuPath. Accept a difference
+        // that is nowhere thicker than twice the tolerance; a real missing region is thicker.
         if (d > TOLERANCE_PX && g.getDimension() == 2 && best.getDimension() == 2 &&
                 g.symDifference(best).buffer(-TOLERANCE_PX).isEmpty()) d = TOLERANCE_PX
         worst = Math.max(worst, d)
         if (d > TOLERANCE_PX) details << "${label}: nearest GeoJSON feature is ${String.format('%.1f', d)} px off"
-        actual.remove(best)
+        actual.remove(match)
     }
     return [ok: details.isEmpty(), details: details.unique(),
             summary: "${expected.size()} object(s), max deviation ${String.format('%.2f', worst)} px" +

@@ -1,34 +1,81 @@
-# QuPath OME-XML / OMERO Integration — Decision Log
+# QuPath ↔ OMERO ROI scripts: decision log
 
-This document records design decisions made during development of the QuPath GeoJSON → OME-XML
-tooling and the OMERO ROI upload pipeline, including rationale and rejected alternatives, so we
-don't re-litigate solved problems.
+Why the scripts work the way they do, and what was tried and rejected. For how to use them, see
+[README.md](README.md). Comments in the code refer to these numbers, so never renumber an entry: when a
+decision changes, add a new one and update the old one's status.
+
+## How it works today
+
+- **Transfer:** both scripts move ROIs as OME-XML through `ome-omero-roitool`, over ICE port 4064. OMERO
+  has no web API for writing ROIs (ADR-007, 008).
+- **Running roitool:** as a separate process with a downloaded Java (ADR-009, 010, 026), stopped early on
+  a fatal error or after a total time limit (ADR-016, 021).
+- **Login:** through the web API. The session key is cached for one server; the password is never saved or
+  put on a command line (ADR-012, 022, 028). The ICE host can differ from the web host (ADR-015, 024).
+- **Push:** class → ROI name, object name → shape text (ADR-014); holes → `Exclude` ROIs (ADR-017).
+- **Pull:** one object per ROI (ADR-020), with rotations applied (ADR-025) and self-crossing outlines
+  repaired (ADR-031). Excludes keep their own class; holes go back into their polygon (ADR-030). Works on the open image or a batch (ADR-029).
+- **Checks:** `--selftest` in both scripts, `check_roi_conversion.groovy` for pulled files (ADR-025), and
+  `check_shared.py` for the code both scripts share (ADR-023).
+
+## Index
+
+**Current**
+
+- 007 · ROI write endpoint: iViewer `persist_rois` is unavailable; OMERO JSON API also ruled out
+- 008 · ROI upload strategy: ome-omero-roitool via ICE/Blitz, integrated into QuPath script
+- 009 · roitool runs as a subprocess, because ICE exits the JVM
+- 010 · Java for roitool: download a JRE from Adoptium
+- 012 · Log in through the web API; cache the session key, never the password
+- 014 · Name/class mapping: ROI.name ← class, Shape.text ← name
+- 015 · Split web/ICE hostname: OMERO_ICE_HOST config + connection-refused retry
+- 016 · Subprocess hang fix: background reader thread + fatalSeen early kill
+- 017 · Polygon holes as "Exclude" ROIs, for Pageant
+- 019 · Pull ROIs with `roitool export`
+- 020 · OME-XML → QuPath: one object per ROI, Exclude subtracted, Shape `Text` as name
+- 021 · Time limit is for the whole run, not for silence
+- 022 · Password goes to roitool on stdin, never on its command line
+- 023 · One push script with `HOLE_MODE`; push/pull shared code kept identical by a check
+- 024 · Failure handling learned on the HMS deployment (split web/ICE hosts)
+- 025 · Apply shape `Transform`; check every GeoJSON against its OME-XML
+- 026 · roitool runs as plain Java with a `lib/*` classpath (supersedes ADR-018)
+- 027 · Headless batch pull: `--id` mode, a batch file, and script-version bookkeeping
+- 028 · The session cache records its web host; another server starts fresh
+- 029 · Batch pull built into the pull script
+- 030 · Excludes keep their own class; only polygon holes are cut out
+- 031 · Outlines that cross themselves keep every loop
+
+**Superseded or abandoned**
+
+- 001 · Propagate `properties.name` to ROI `Name` and shape `Text`
+- 011 · ICE SSL plugin classloader conflict
+- 013 · QuPath quit after a successful upload
+- 018 · Windows: launch roitool without its `.bat`
+
+**About other tools**
+
+- 002 · Headless batch processing via standalone Groovy script, not QuPath CLI
+- 003 · GeoJSON → OME-XML field mappings
+- 004 · No dependency on QuPath PathObject model in headless script
+- 005 · Ellipse recovery from polygon ring
+- 006 · SSL certificate fix: patch QuPath OMERO extension, not system keystore
 
 ---
 
 ## ADR-001 · Propagate `properties.name` to ROI `Name` and shape `Text`
 
-**Status:** Refined — see ADR-014 for current mapping in `send_rois_to_omero.groovy`
+**Status:** Superseded by ADR-014
 
-**Context:**  
-The original `OME_XML_export.groovy` (Glencoe Software, 2019) set `ROI/@Name` exclusively from
-`path.pathClass.name`. QuPath GeoJSON exports carry the user-visible object name in
-`properties.name` (e.g. `"1320554B_ROI_3 n=3"`), which was being silently dropped.
-
-**Initial decision:**  
-1. `omeROI.setName()` uses `path.getName()` first, falling back to `path.pathClass.name`.
-2. `shape.setText(path.getName())` is called for every shape type.
-
-This conflated name and class into a single field. The mapping was later separated so class and
-name occupy distinct OME-XML attributes — see ADR-014.
-
-**Rejected alternatives:**  
-- Storing only in `MapAnnotation` `qupath:name` key — that was already working, but downstream
-  tools that read native OME-XML attributes (not MapAnnotation pairs) would miss the name.
+The original `OME_XML_export.groovy` (Glencoe Software, 2019) wrote only the class, to `ROI/@Name`, and
+dropped the object's name. The first fix wrote the name to both `ROI/@Name` and shape `Text`, which
+mixed up name and class. Storing the name only in the `qupath:name` MapAnnotation was rejected: tools
+that read native OME-XML attributes would miss it.
 
 ---
 
 ## ADR-002 · Headless batch processing via standalone Groovy script, not QuPath CLI
+
+**Scope:** `geojson_to_ome_xml.groovy`, a separate tool that is not in this folder
 
 **Status:** Implemented as `geojson_to_ome_xml.groovy`
 
@@ -61,6 +108,8 @@ and extra downloads.
 
 ## ADR-003 · GeoJSON → OME-XML field mappings
 
+**Scope:** `geojson_to_ome_xml.groovy`, a separate tool that is not in this folder
+
 **Status:** Implemented in `geojson_to_ome_xml.groovy`
 
 **Context:**  
@@ -92,6 +141,8 @@ by reading the original script and inspecting real exported files.
 
 ## ADR-004 · No dependency on QuPath PathObject model in headless script
 
+**Scope:** `geojson_to_ome_xml.groovy`, a separate tool that is not in this folder
+
 **Status:** Implemented
 
 **Context:**  
@@ -110,6 +161,8 @@ calls but diverge in how they obtain geometry and properties. This is intentiona
 ---
 
 ## ADR-005 · Ellipse recovery from polygon ring
+
+**Scope:** `geojson_to_ome_xml.groovy`, a separate tool that is not in this folder
 
 **Status:** Implemented
 
@@ -135,11 +188,9 @@ This matches what QuPath originally used to generate the approximated polygon.
 
 ---
 
-*Last updated: 2026-05-13*
-
----
-
 ## ADR-006 · SSL certificate fix: patch QuPath OMERO extension, not system keystore
+
+**Scope:** the QuPath OMERO extension, not the scripts in this folder
 
 **Status:** Implemented (patched extension JAR)
 
@@ -210,7 +261,7 @@ input — which we already produce.
 `send_rois_to_omero.groovy` is a self-contained QuPath script that:
 1. Auto-downloads and caches `ome-omero-roitool` v0.2.7 (ZIP from GitHub) on first run,
    stored in the QuPath user directory — no manual install needed
-2. Extracts OMERO server host and image ID from the currently open image URI automatically
+2. Fills in the OMERO server host and image ID from the open image's URI or a pasted link
 3. Passes `--key <session-key>` for auth — obtains an ICE session UUID via web login
    (`/api/v0/login/`) and caches it; see ADR-012 for the full auth flow
 4. Exports all annotations + detections to a temp OME-XML (self-contained; no external script)
@@ -231,215 +282,87 @@ build configuration and was not needed.
 
 ---
 
-*Last updated: 2026-05-13*
+## ADR-009 · roitool runs as a subprocess, because ICE exits the JVM
+
+**Status:** Implemented in both scripts. Launch details: ADR-010 (which Java) and ADR-026 (command line)
+
+**Context:**
+When `ome-omero-roitool` finishes, its ICE client calls `System.exit()`. Run inside QuPath, that closes
+QuPath.
+
+**Decision:**
+Run roitool as a separate Java process. The exit then ends only that process.
+
+**Rejected alternatives:**
+
+| Approach | Why not |
+|---|---|
+| Block the exit with a `SecurityManager` | Not available on the Java version QuPath 0.7 runs on |
+| Load roitool inside QuPath on its own thread | ICE's class loading broke (ADR-011) and QuPath still quit (ADR-013) |
+| Subprocess using QuPath's own Java | QuPath ships without a `java` program (ADR-010) |
+| Subprocess using the system's Java | Users would have to install Java |
 
 ---
 
-## ADR-009 · ICE shutdown hook kills QuPath: subprocess + auto-downloaded JRE (Adoptium)
+## ADR-010 · Java for roitool: download a JRE from Adoptium
 
-**Status:** Implemented in `send_rois_to_omero.groovy`
+**Status:** Implemented in the shared `provisioning` block
 
-**Context:**  
-`ome-omero-roitool` uses the OMERO ICE/Blitz client, which registers a JVM shutdown hook that
-calls `System.exit(0)` on clean finish. When invoked as a subprocess this is fine, but when
-invoked in-process inside the running QuPath JVM it would kill QuPath entirely.
+**Context:**
+roitool needs a `java` program (ADR-009). QuPath's bundled runtime leaves it out. When QuPath starts
+from the macOS Dock, `JAVA_HOME` is not set either, and `/usr/libexec/java_home` and `which java` only
+work if the user has installed Java.
 
-**First attempt: SecurityManager trap**  
-Installed a custom `SecurityManager` that intercepts `checkExit()` and throws a
-`SecurityException` instead, then restores the original manager in `finally`. This is the
-classic pattern for embedding tools that call `System.exit()`.
-
-**Why it failed:**  
-`SecurityManager` was deprecated in Java 17 and **completely removed in Java 18+**. QuPath 0.7+
-runs on a recent JVM, so `System.setSecurityManager()` throws `UnsupportedOperationException`
-at runtime. The approach is dead on modern QuPath.
-
-**Second attempt: subprocess with QuPath's bundled JRE**  
-Run roitool as an external subprocess using the JRE bundled inside QuPath. Problem: QuPath
-packages its runtime as a **jlink image**, which strips out the `bin/java` executable — only
-`Contents/MacOS/java` (a launcher shim) exists on macOS (see ADR-010 for full resolution chain).
-This attempt was abandoned.
-
-**Third attempt: in-process via daemon thread + reflection**  
-Load the roitool JARs into a child `URLClassLoader` and invoke `main()` via reflection on a
-daemon thread, using a `CountDownLatch` for completion. ICE's `System.exit()` terminates the
-thread rather than the JVM. This approach worked mechanically but required setting the thread
-context classloader before invocation (ADR-011) and still surfaced classloader fragility
-(ADR-013). It was ultimately abandoned in favour of the subprocess approach below.
-
-**Final decision: subprocess with auto-downloaded JRE (Adoptium)**  
-`send_rois_to_omero.groovy` runs roitool as a `ProcessBuilder` subprocess and supplies
-a `JAVA_HOME` by checking for a previously cached Adoptium JRE in the QuPath user directory,
-downloading one on first run if absent (~50 MB, one-time). See ADR-010 for the full resolution
-history.
-
-This eliminates the external-dependency objection to the subprocess approach — the JRE is
-self-provisioned. `System.exit()` in the subprocess kills only the child process; QuPath
-remains alive.
-
-**What was tried and why each was rejected:**
-
-| Approach | Verdict | Reason |
-|---|---|---|
-| `SecurityManager` trap | ❌ | Removed in Java 18+; not available in modern QuPath |
-| Subprocess with QuPath JRE | ❌ | jlink image has no `bin/java`; needs system Java |
-| In-process daemon thread + reflection | ❌ | Classloader fragility with ICE; see ADR-011, ADR-013 |
-| Subprocess with system Java | ⚠️ | Works, but requires user to have Java installed |
-| Subprocess with auto-downloaded Adoptium JRE | ✅ Chosen | Self-provisioned; exit() kills subprocess only |
+**Decision:**
+Download a JRE from the Adoptium API on first use (~50 MB) and keep it in the QuPath user directory as
+`jre-<version>-<os>-<arch>`. On macOS `java` is in `Contents/Home/bin`; elsewhere it is in `bin`.
 
 ---
 
-## ADR-010 · JAVA_HOME resolution: auto-download JRE from Adoptium
+## ADR-011 · ICE SSL plugin classloader conflict
 
-**Status:** Resolved in `send_rois_to_omero.groovy` (supersedes earlier "skip subprocess" conclusion)
+**Status:** Abandoned along with running roitool inside QuPath (ADR-009)
 
-**Context:**  
-During the subprocess approach (see ADR-009), we spent time trying to resolve a usable
-`JAVA_HOME` to pass to the roitool shell script. The resolution chain attempted was:
-
-1. `$JAVA_HOME` env var — not set when QuPath launches from the macOS dock/app bundle
-2. `System.getProperty("java.home")` — returns QuPath's jlink runtime root; no `bin/java` there
-3. `ProcessHandle.current().info().command()` — returns `Contents/MacOS/java` launcher shim;
-   walking up the directory tree did not reliably yield a directory with a proper `bin/java`
-4. `/usr/libexec/java_home` (macOS utility) — works if a system JDK is installed, but
-   introduces the system Java dependency we were trying to avoid
-5. `which java` — same problem
-
-**Key finding:**  
-QuPath's jlink runtime intentionally omits a standalone `java` binary. There is no reliable,
-cross-platform, zero-external-dependency way to obtain a `java` executable from within a
-QuPath script when QuPath was launched as a `.app` bundle on macOS.
-
-**Initial (wrong) conclusion:**  
-Abandon the subprocess approach in favour of in-process classloader invocation (ADR-009 third
-attempt). That path turned out to be fragile for other reasons (ADR-011, ADR-013).
-
-**Final decision:**  
-Resolve `JAVA_HOME` by auto-downloading a JRE from the Adoptium API on first run, cached in
-the QuPath user directory. Resolution in `send_rois_to_omero.groovy`:
-
-1. Previously cached Adoptium JRE in `<userDir>/jre-<version>-<os>-<arch>/`
-2. Download from `api.adoptium.net/v3/binary/latest/...` and cache
-
-macOS Adoptium JREs are `.app` bundles; `java` is at `Contents/Home/bin/java`. Linux/Windows
-have `bin/java` at the archive root after stripping the top-level directory entry.
-
-**Implication:**  
-The subprocess approach is viable as long as a `java` binary can be located or provisioned.
-Auto-download is the zero-configuration, self-contained path.
+ICE finds its SSL plugin through the thread's context classloader. With roitool loaded in a child
+`URLClassLoader`, it could not see its own classes until the thread's context classloader was set to
+that child loader. This applies to any library that finds plugins this way (JDBC, JNDI,
+`ServiceLoader`).
 
 ---
 
-*Last updated: 2026-05-13*
+## ADR-012 · Log in through the web API; cache the session key, never the password
+
+**Status:** Implemented in the shared `session-cache` and `credentials` blocks. Amended by ADR-022,
+ADR-024 and ADR-028
+
+**Context:**
+roitool's `--key` takes an ICE session key. We wanted to log in once without saving a password.
+
+**Key discovery:**
+OMERO's `/api/v0/login/` returns a `sessionUuid`, and that UUID **is** the ICE session key.
+
+**Decision:**
+1. Ask for the username and password, get a CSRF token from `/api/v0/token/`, then post to
+   `/api/v0/login/`.
+2. Save `web_host`, `ice_host`, `username` and `session_key` in `.omero_qupath_creds`, in the QuPath
+   user directory.
+3. Later runs use the saved key. When roitool rejects it, only the key is cleared, and the next run
+   asks for a login.
+
+**Limits:**
+- The web API cannot tell whether an ICE key is still valid, so an expired key only shows when
+  roitool fails.
+- The ICE session expires after about 10 min idle by default, long before the web login does.
+- If the web login fails, roitool logs in with the password itself (ADR-022) and no key is saved.
 
 ---
 
-## ADR-011 · ICE SSL plugin classloader conflict (in-process path — superseded)
+## ADR-013 · QuPath quit after a successful upload
 
-**Status:** Superseded — in-process reflection approach was abandoned; see ADR-009
+**Status:** Resolved by ADR-009
 
-**Context:**  
-During the in-process reflection attempt (ADR-009 third attempt), a new error appeared:
-`IceSSL.PluginFactory` could not find its own classes at runtime. ICE's SSL plugin uses
-`Class.forName()` and `ServiceLoader` internally for plugin discovery, both of which resolve
-against the **thread context classloader** — not the caller's classloader. Since the roitool
-classes were loaded into a child `URLClassLoader` but the thread's context classloader was still
-QuPath's classloader, ICE's plugin factory couldn't see its own classes across the boundary.
-
-**Fix applied at the time:**  
-Before invoking `mainMethod.invoke()`, set the thread's context classloader to the roitool
-classloader, and restore the original in `finally`:
-
-```groovy
-def originalContextLoader = Thread.currentThread().contextClassLoader
-Thread.currentThread().contextClassLoader = roitoolClassLoader
-try {
-    mainMethod.invoke(null, [args] as Object[])
-} finally {
-    Thread.currentThread().contextClassLoader = originalContextLoader
-}
-```
-
-**Why this ADR is retained:**  
-The general principle is still valid: any library loaded via a child `URLClassLoader` and
-invoked by reflection requires the thread context classloader to be set before the call.
-This applies to JNDI, JDBC, ICE, and any other `ServiceLoader`-based plugin architecture.
-
-**Why the approach was abandoned:**  
-The classloader fix resolved the SSL plugin error, but the in-process path continued to surface
-fragility (ICE's `System.exit()` behaviour, stdout stream redirection). The subprocess +
-Adoptium JRE approach (ADR-009, ADR-010) is cleaner and is the current implementation.
-
----
-
-## ADR-012 · OMERO auth strategy: web login to /api/v0/login/ exchanges credentials for ICE session UUID; cache UUID, never password
-
-**Status:** Implemented
-
-**Context:**  
-The roitool `--key` flag requires an ICE session UUID. We needed a way to obtain and cache
-this without storing the user's password on disk between runs.
-
-**Key discovery:**  
-OMERO's JSON API `/api/v0/login/` endpoint (POST with username + password + CSRF token) returns
-a `sessionUuid` in the response JSON. This UUID **is** the ICE session key — the same token
-used by `omero.client.joinSession()`. This means a single web login call gives us the ICE key
-without needing the ICE/Blitz protocol at all for auth.
-
-**Auth flow implemented:**
-1. On first run: prompt username + password via QuPath dialog
-2. POST to `/api/v0/token/` to get CSRF token (required by Django)
-3. POST to `/api/v0/login/` with credentials + CSRF token
-4. Parse `sessionUuid` from response → this is the ICE key
-5. Cache `{username, session_key}` to `~/.omero_qupath_creds` (Java `.properties` file)
-6. On subsequent runs: load key from cache, skip prompt entirely
-7. On session expiry: roitool exits with permission error → session key cleared (the ICE host
-   is kept, ADR-024) → next run re-prompts
-
-**What is and isn't stored on disk:**
-- ✅ Cached: OMERO username, ICE session UUID
-- ❌ Never stored: password
-
-**Bug found and fixed during development:**  
-The initial implementation had two bugs:
-- `"Using cached session key"` was printed twice (duplicate print statement)
-- The session key was never written to cache after a successful web login — only the failed
-  path wrote to disk. Fixed by writing the cache immediately after `sessionUuid` is parsed.
-
----
-
-## ADR-013 · QuPath crash after roitool completes: caused by System.exit() from ICE shutdown hook
-
-**Status:** Resolved by subprocess isolation (ADR-009 final decision)
-
-**Context:**  
-After getting the first successful ROI upload (confirmed in OMERO), QuPath crashed/quit at the
-end of the run. The crash was caused by ICE's JVM shutdown hook calling `System.exit(0)` after
-a clean finish, which terminated the entire QuPath JVM.
-
-**Initial suspicion (wrong):**  
-`System.setOut`/`System.setErr` stream redirection was suspected — QuPath's JavaFX UI thread
-has strict expectations about stdout/stderr, and stream manipulation during ICE teardown could
-destabilize the JVM.
-
-**Actual cause:**  
-ICE's shutdown hook calls `System.exit(0)`. When roitool runs in-process (via reflection on the
-QuPath JVM), this exits QuPath itself, not just the roitool invocation.
-
-**Intermediate fix (abandoned):**  
-Running roitool on a daemon thread with a `CountDownLatch` was tried; `System.exit()` would
-terminate the thread rather than the JVM. This was fragile alongside the classloader issues
-(ADR-011) and was abandoned.
-
-**Final resolution:**  
-Run roitool as a `ProcessBuilder` subprocess with a `JAVA_HOME` supplied from the auto-downloaded
-Adoptium JRE (ADR-009, ADR-010). `System.exit()` in the subprocess kills only the child
-process — QuPath is completely unaffected. Verified by `test_shutdown_hook3.groovy`, which
-prints `"Done — if you see this, QuPath survived!"` after the subprocess exits.
-
-**Significance:**  
-This was the final blocker. Once the subprocess + Adoptium JRE approach was in place, uploads
-completed successfully and QuPath remained alive.
+The first working upload closed QuPath. Redirected stdout/stderr was suspected first, but the cause was
+ICE calling `System.exit()` inside QuPath's own process.
 
 ---
 
@@ -514,150 +437,48 @@ Failed connections are detected and killed within ~5 seconds instead of ~120 sec
 
 ---
 
-## ADR-017 · Pageant variant: "Exclude" ROI for polygon holes
+## ADR-017 · Polygon holes as "Exclude" ROIs, for Pageant
 
-**Status:** Implemented as `HOLE_MODE = "exclude"` in `send_rois_to_omero.groovy`; the separate
-`_pageant` file is superseded by ADR-023
+**Status:** Implemented as `HOLE_MODE = "exclude"` (ADR-023). For hand-drawn Excludes see ADR-030
 
-**Context:**  
-Pageant (Glencoe Software) computes per-object measurements on OMERO ROIs. It does not natively
-handle polygon holes — interior ring shapes rendered as sibling shapes in the same Union (the
-base script's approach) are measured as filled regions, not subtracted.
+**Context:**
+Pageant (Glencoe Software) analyses the cells inside OMERO ROIs. It treats a hole stored next to its
+outline as another filled region. It does leave out every cell whose centroid is inside a ROI named
+`Exclude`.
 
-Pageant's workaround: a ROI with `ROI/@Name = "Exclude"` is spatially subtracted from any
-enclosing exterior ROI when computing measurements.
+**Decision:**
+Write an object's outline as one ROI and all its holes as a second ROI named `Exclude`, with the same
+MapAnnotation as the object. The hole shapes keep `.hole.` in their Shape IDs.
 
-**Decision:**  
-Create a separate script `send_rois_to_omero_pageant.groovy` that differs only in the
-`AreaROI`/`GeometryROI` handling:
-- Exterior rings → main ROI (same as base script, minus hole shapes)
-- All interior rings (holes) → separate ROI with `ROI/@Name = "Exclude"`, same MapAnnotation
-  metadata as the parent object, and Shape IDs preserving the `.hole.` naming convention
-
-`addROI` returns `int` (ROIs emitted) instead of `void`, so the index counter accumulates
-correctly when a single QuPath object produces two ROIs.
-
-**Why no explicit exterior–interior link:**  
-Pageant resolves the association spatially — an Exclude ROI is subtracted from whichever
-exterior ROI spatially contains it. This is sufficient for non-overlapping annotations (the
-common case in pathology).
-
-**Rejected alternative:**  
-A runtime flag in the base script — kept as a separate file to avoid conditional complexity
-in the hot path and to make each script independently readable.
+**Limit:**
+Nothing links an Exclude to its object, so in Pageant a hole also leaves out the cells of any other
+annotation inside it. That works as long as annotations do not overlap.
 
 ---
 
-## ADR-018 · Windows roitool execution: bypass .bat with java.exe + @argfile
+## ADR-018 · Windows: launch roitool without its `.bat`
 
-**Status:** Superseded by ADR-026 (roitool runs as plain Java with a `lib/*` classpath on every OS)
+**Status:** Superseded by ADR-026
 
-**Context:**  
-On Windows, roitool is distributed as a `.bat` file. When the script first called the `.bat`
-via `ProcessBuilder`, roitool exited with code 255 and printed `The input line is too long`.
-The root cause: `cmd.exe` has an **8191-character command-line limit**. The `.bat` expands its
-entire classpath (dozens of JARs) into a single `java -classpath <...>` invocation, which
-routinely exceeds this limit.
-
-macOS and Linux are unaffected — bash has an `ARG_MAX` of ~2 MB. On those platforms the script
-continues to invoke the shell script directly via `/bin/bash`.
-
-**Debugging iterations on Windows:**
-
-1. **Exit code 255 / "input line too long"**  
-   Calling the `.bat` directly via `ProcessBuilder`. The `.bat`'s `set CLASSPATH=...` line,
-   when substituted by `cmd.exe`, exceeded 8191 chars.  
-   Fix direction: bypass the `.bat` and invoke `java.exe` directly.
-
-2. **`arraycopy: element type mismatch` (GString type error)**  
-   After switching to `["${javaHome}\\bin\\java.exe", ...]`, the list contained Groovy `GString`
-   instances rather than `java.lang.String`. `ProcessBuilder` requires a `List<String>` and the
-   array copy failed at native dispatch.  
-   Fix: concatenate strings explicitly — `javaHome.toString() + "\\bin\\java.exe"` — so the
-   list contains real `String` elements.
-
-3. **`ClassNotFoundException: com.glencoesoftware.roitool.Main`**  
-   An `eachFile` scan of the `lib/` directory returned an empty list (silent iteration failure).  
-   Fix: parse the classpath directly from the `.bat` — find the `set CLASSPATH=` line, strip the
-   prefix, replace `%APP_HOME%` with the real installation path. `eachFileRecurse` on `lib/`
-   remains as a fallback if bat parsing finds nothing.
-
-**Final solution:**  
-Java supports `@argfile` — a file containing JVM flags, one per line, passed as `@path/to/file`.
-This bypasses `cmd.exe`'s length limit entirely because the JVM launcher reads the file before
-`cmd.exe` sees any classpath content.
-
-```groovy
-def appHome = toolExe.parentFile.parentFile.absolutePath
-def classpath = null
-def mainClass = "com.glencoesoftware.roitool.Main"
-toolExe.eachLine { line ->
-    def t = line.trim()
-    if (t.startsWith("set CLASSPATH="))
-        classpath = t.substring("set CLASSPATH=".length()).replace("%APP_HOME%", appHome)
-    if (t.contains("-classpath") && t.contains("%*")) {
-        def m = t =~ /\s([a-z][a-zA-Z0-9.]+)\s+%\*/
-        if (m.find()) mainClass = m.group(1)
-    }
-}
-if (!classpath) {
-    def jars = []
-    new File(appHome, "lib").eachFileRecurse { f ->
-        if (!f.directory && f.name.endsWith(".jar")) jars << f.absolutePath
-    }
-    classpath = jars.join(';')
-}
-// Java argfile: backslashes are escape chars inside quotes → use forward slashes
-cpArgFile = File.createTempFile("roitool_cp_", ".args")
-cpArgFile.deleteOnExit()
-cpArgFile.text = "-cp\n\"${classpath.replace('\\', '/')}\"\n"
-
-cmd = [javaHome.toString() + "\\bin\\java.exe",
-       "@" + cpArgFile.absolutePath,
-       mainClass] + importArgs
-```
-
-Key details:
-- `@argfile` is parsed by the JVM launcher, not `cmd.exe` — no length limit.
-- Backslashes are escape characters inside quotes in Java argfiles; replacing with forward slashes
-  is necessary and valid on Windows Java.
-- The argfile is created in a temp location and deleted in `finally` after the subprocess exits.
-- `mainClass` is parsed from the `.bat`'s invocation line; hardcoded fallback to
-  `com.glencoesoftware.roitool.Main` if the regex doesn't match.
+roitool's `.bat` puts every jar on one command line, which exceeds `cmd.exe`'s limit of 8191 characters
+("The input line is too long"). The first fix read the classpath out of the `.bat` into a Java
+`@argfile`; ADR-026 replaced it with something simpler. Still worth knowing: `ProcessBuilder` needs real
+`String`s, so convert Groovy GStrings first.
 
 ---
 
-## ADR-019 · Pull direction: `roitool export`, reusing the ADR-012 auth path
+## ADR-019 · Pull ROIs with `roitool export`
 
 **Status:** Implemented as `pull_rois_from_omero.groovy`
 
-**Context:**
-ROI upload (ADR-008) had no counterpart for reading ROIs back out of OMERO into QuPath.
-Three options were evaluated:
+| Option | Verdict |
+|---|---|
+| QuPath OMERO extension's own ROI import | ❌ Not installed on the target machine, and does not know about `Exclude` ROIs |
+| OMERO JSON API, `GET /api/v0/m/rois/?image=<id>` | ⚠️ Works, but needs a web session as well as the ICE key we already keep, and the two expire separately |
+| `ome-omero-roitool export` | ✅ Same options, login and launch code as `import` |
 
-| Option | Approach | Verdict |
-|--------|----------|---------|
-| A | QuPath OMERO extension's own ROI import | ❌ Not installed on the target machine, and it has no notion of the Pageant "Exclude" convention (ADR-017) |
-| B | OMERO JSON API `GET /api/v0/m/rois/?image=<id>` | ⚠️ Reading works, but it authenticates with Django session cookies — a second auth system alongside the ICE session key we already cache, which cannot authenticate it |
-| C | `ome-omero-roitool export` | ✅ Chosen |
-
-**Decision:**
-roitool's `export` sub-command takes the same options as `import`
-(`--key`, `--server`, `--port`, then `<imageId> <output>`), so the entire front half of
-`send_rois_to_omero_pageant.groovy` carries over unchanged: cached ICE session key
-(ADR-012), auto-downloaded Adoptium JRE (ADR-010), subprocess isolation (ADR-009),
-ICE hostname retry (ADR-015), fatal-error early kill (ADR-016) and the Windows
-`@argfile` invocation (ADR-018). Only the sub-command and the direction of the
-OME-XML conversion differ.
-
-Kept as a separate script rather than a direction flag on the push script, following
-the precedent in ADR-017: each file stays independently readable.
-
-**Why not the web API:**
-ADR-007 established there is no web *write* path for ROIs. A web *read* path does exist,
-but using it would mean maintaining Django cookie auth beside the ICE key — two auth
-systems on independent expiry clocks (see the note in ADR-012) for no gain, since the
-ICE key we already hold is what `export` wants.
+Pull is a separate script rather than a direction switch on the push script. The code they have in
+common is kept identical by a check (ADR-023).
 
 ---
 
@@ -680,7 +501,7 @@ already reads OME-XML into QuPath. It was not reused:
 | OME-XML | QuPath |
 |---|---|
 | All polygon shapes of one ROI | One object — rings unioned as JTS geometry, then `GeometryTools.geometryToROI` |
-| ROI `Name="Exclude"` | Subtracted from the object that spatially covers it, restoring interior rings |
+| ROI `Name="Exclude"` | Polygon hole from the push script: cut out of its polygon. Any other: an object with class `Exclude` (ADR-030) |
 | Shape ID containing `.hole.` | Interior ring (base script convention) |
 | MapAnnotation `qupath:class` / `qupath:name` / `qupath:metadata:*` | Class, name, metadata |
 | Shape `Text` | Object name when no `qupath:name` — the inverse of ADR-014 |
@@ -707,38 +528,24 @@ regression.
 
 ---
 
-## ADR-021 · Export timeout must be total wall-clock, not idle
+## ADR-021 · Time limit is for the whole run, not for silence
 
-**Status:** Implemented; now one `ROITOOL_TIMEOUT_SEC` shared by push and pull (ADR-026)
+**Status:** Implemented as `ROITOOL_TIMEOUT_SEC`, shared by push and pull (ADR-026)
 
 **Context:**
-The push script caps the roitool subprocess at 120 s total, with ADR-016's fatal-error
-early kill layered on top. Reusing that budget for `export` killed healthy exports.
+The original limit of 120 s killed healthy exports. roitool prints nothing between "ROI export started"
+and the finished file, so silence does not mean it is stuck.
 
-**Measured** — `brontes` slide 4318, LAN server:
+| Measured on a LAN server | ROIs | Export | OME-XML | Import into QuPath |
+|---|---|---|---|---|
+| One image | 1118 | 244 s | 1.0 MB | 0.6 s |
 
-| ROIs | Export | OME-XML | Import into QuPath |
-|---|---|---|---|
-| 1118 | 244 s | 1.0 MB | 0.6 s |
+**Decision:**
+- Allow 1800 s in total, about 9000 ROIs at ~0.2 s each.
+- Print a line every 30 s, so a slow run does not look stuck.
+- Report a timeout as a timeout and name the setting to raise. Before, it looked like a crash.
 
-roitool logs `ROI export started` about 2 s in and then prints **nothing at all** until it
-writes the finished file — no progress, no partial output on disk. Consequences:
-
-1. An idle/output-based timeout cannot work: silence is the normal state during the fetch.
-   The budget has to be total wall-clock — `EXPORT_TIMEOUT_SEC = 1800`, roughly 9000 ROIs
-   at the measured ~0.2 s per ROI.
-2. A timeout is now reported *as* a timeout, naming the constant to raise. Previously the
-   force-kill surfaced as `roitool exited with code -1` with an empty log — indistinguishable
-   from a crash — and the `finally` block then deleted the temp file, leaving nothing to inspect.
-3. A heartbeat is printed every 30 s while waiting, so a slow export looks slow rather than hung.
-
-Fetching dominates end to end: the OME-XML → QuPath conversion is ~0.2% of total runtime,
-so there is no value in optimising the import side.
-
-**Also:** `SUBPROCESS_HEAP` (default `4g`) is passed to the subprocess as `JAVA_OPTS` on
-macOS/Linux — the Gradle start script forwards `JAVA_OPTS`, `DEFAULT_JVM_OPTS` and
-`OME_OMERO_ROITOOL_OPTS` — and as `-Xmx` in the `@argfile` on Windows, where the `.bat` is
-bypassed (ADR-018).
+Nearly all the time goes to fetching, so speeding up the import would gain nothing.
 
 ---
 
@@ -846,6 +653,13 @@ agrees with the converter. So it does two things:
 
 The batch file runs it over the output folder after every run.
 
+**Later changes:** objects are paired by bounding box, which is faster. A difference that is nowhere
+thicker than 2 px is accepted, because curves are turned into polygons differently here and in QuPath.
+Zero-size shapes are ignored, files without a GeoJSON are counted as skipped, and a crash on one file
+fails only that file. It also checks which objects have the class
+`Exclude`. The check can repeat a mistake made in the converter, so when the rules change, work out the
+expected result by hand in `--selftest` as well.
+
 ---
 
 ## ADR-026 · roitool runs as plain Java with a `lib/*` classpath (supersedes ADR-018)
@@ -876,7 +690,7 @@ classified correctly.
 
 ## ADR-027 · Headless batch pull: `--id` mode, a batch file, and script-version bookkeeping
 
-**Status:** Implemented — `pull_rois_from_omero.groovy --id`; batch file kept with the project
+**Status:** `--id` and `--file` are current; for new batches use ADR-029. Implemented — `pull_rois_from_omero.groovy --id`; batch file kept with the project
 (`P205-.../YC-script/pull_rois_on_orion.bat`)
 
 **Context:**
@@ -919,4 +733,69 @@ The cache still holds **one** server: log in to the right one before a batch.
 
 ---
 
-*Last updated: 2026-10-26*
+## ADR-029 · Batch pull built into the pull script
+
+**Status:** Implemented — Run with no image open, or `--batch <images.csv> --out <folder>`
+
+**Context:**
+A batch needed a separate shell or `.bat` file around `--id` (ADR-027), a login inside QuPath first, and
+an open image just to reach that login. Starting QuPath once per image also added several seconds each.
+
+**Decision:**
+- With no image open, the script asks for a CSV and an output folder instead of showing an error.
+- Each CSV line needs an OMERO link or image ID and an output name, in either order. The whole file is
+  checked first; bad or repeated names, missing links or a second server stop it before anything is
+  pulled.
+- Images are pulled one at a time until one succeeds, which settles the ICE host and proves the login.
+  The rest run four at a time (`BATCH_PARALLEL`). Conversion stays on one thread.
+- One rejected image may just be private, so the batch carries on. Three in a row means the login
+  expired: the batch stops and the key is cleared.
+- Images with a GeoJSON are skipped, so running it again finishes the job. A GeoJSON gets its final name
+  only once complete.
+
+**Limit:** roitool may not distinguish an image without ROIs from one that does not exist, so the
+summary lists both together.
+
+---
+
+## ADR-030 · Excludes keep their own class; only polygon holes are cut out
+
+**Status:** Implemented — `isPolygonHole` in `pull_rois_from_omero.groovy`, and in
+`check_roi_conversion.groovy`
+
+**Context:**
+Pull was written to undo the push script's holes (ADR-017), so it cut every ROI named `Exclude` out of
+the regions around it. People also draw Excludes by hand in PathViewer. Cutting those out changed the
+outlines people drew, lost labels such as "Exclude, necrosis", and left slivers. Rectangle and ellipse
+Excludes were not cut at all, and came back without a class.
+
+**Decision:**
+
+| `Exclude` ROI | In QuPath |
+|---|---|
+| Hole split off by the push script | Put back into its polygon: it was never an object of its own |
+| Any other | An object with class `Exclude` and its own label; the regions under it are unchanged |
+
+Only the push script writes `qupath:*` pairs, and it gives a hole the class of the polygon it came from.
+An Exclude object that is pushed carries the class `Exclude`, so it is not mistaken for a hole when
+pulled again.
+
+**Consequence:** whatever reads the result must apply the Excludes. Pageant leaves out cells whose
+centroid is inside one.
+
+**Stay true to the drawing:** pull does not tidy up what people drew. Tiny regions, and a ROI named
+`Include` but labelled "Exclude", are kept. Mistakes are fixed in OMERO and pulled again.
+
+**Rejected alternative:** cutting hand-drawn Excludes out of everything they overlap. It gives the same
+cells, and works with tools that do not know about Excludes, but the drawings cannot be recovered from
+the result.
+
+---
+
+## ADR-031 · Outlines that cross themselves keep every loop
+
+**Status:** Implemented — `buildAreaGeometry` in `pull_rois_from_omero.groovy`
+
+A hand-drawn outline can cross itself, like a figure-eight. The usual repair, `buffer(0)`, silently drops
+loops drawn in the opposite direction; in one batch it lost up to 6.2 million px² from a single region.
+JTS's `GeometryFixer` keeps them all. `--selftest` guards this with a bow-tie whose area is known.

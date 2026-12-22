@@ -16,22 +16,26 @@
  *   5. Runs `ome-omero-roitool export` as a subprocess into a temp OME-XML file
  *   6. Converts the OME-XML back into QuPath objects:
  *        - all polygon shapes of one OME ROI → ONE QuPath object (restores MultiPolygon)
- *        - ROIs named "Exclude" are spatially subtracted from their container,
- *          inverting the Pageant hole convention (ADR-017)
+ *        - ROIs named "Exclude" become objects with class Exclude (ADR-030), except polygon
+ *          holes from the push script, which go back into their polygon (ADR-017)
  *        - MapAnnotation qupath:* pairs restore class, name, and metadata
  *        - each shape's Transform is applied, e.g. PathViewer's rotated shapes (ADR-025)
  *   7. Cleans up the temp file
  *
  * Requirements:
  *   - QuPath 0.7 (uses PathClass.fromString / GeometryTools.geometryToROI)
- *   - An image open in QuPath to receive the objects
+ *   - An image open in QuPath to receive the objects, unless running a batch
  *   - OMERO ICE port 4064 reachable
  *
  * Offline / testing:
  *   --file <path.ome.xml>   skip OMERO entirely and import a local OME-XML (no image needed)
  *   --geojson <path>        with --file or --id: also write the objects as a GeoJSON FeatureCollection
  *
- * Headless batch (no dialogs; needs a session key cached by one interactive run):
+ * Batch: click Run with no image open, then choose a CSV (one image per line: an output
+ * name and an OMERO link or image ID) and an output folder (ADR-029).
+ *
+ * Headless (no dialogs; needs a session key cached by one interactive run):
+ *   --batch <images.csv> --out <folder>
  *   --id <image id> --xml <out.ome.xml> [--geojson <out.geojson>]   (ADR-027)
  *   --selftest              run the conversion checks, no network or image needed
  *   (pass via QuPath CLI:  QuPath script pull_rois_from_omero.groovy -a --selftest)
@@ -59,6 +63,8 @@ ROITOOL_TIMEOUT_SEC = 1800
 // "Annotation", which would otherwise become a QuPath class on every object pulled.
 // Names not listed here (e.g. Pageant's "Include") still become the object's class.
 GENERIC_ROI_NAMES = ["Annotation"]
+// Images fetched at once in a batch; each runs its own Java process.
+BATCH_PARALLEL = 4
 // ──────────────────────────────────────────────────────────────────────────────
 
 import java.net.URI
@@ -78,6 +84,7 @@ import org.locationtech.jts.geom.Geometry
 import org.locationtech.jts.geom.GeometryFactory
 import org.locationtech.jts.geom.util.AffineTransformation
 import org.locationtech.jts.geom.util.GeometryFixer
+import qupath.fx.dialogs.FileChoosers
 import qupath.lib.common.ColorTools
 import qupath.lib.geom.Point2
 import qupath.lib.gui.prefs.PathPrefs
@@ -98,14 +105,19 @@ if (scriptArgs.contains('--selftest')) {
         [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].collect { new Coordinate(it[0], it[1]) } as Coordinate[]
     }
 
-    // Geometry layer: an Exclude region is subtracted only where it is contained
+    // Geometry layer: a hole is subtracted only from the polygon around it
     def outer = buildAreaGeometry([square(0, 0, 100, 100)], [], gf)
     assert outer.area == 10000d : "exterior area ${outer.area}"
-    def holed = subtractExcludes(outer, [buildAreaGeometry([square(25, 25, 75, 75)], [], gf)])
+    def holed = subtractHoles(outer, [buildAreaGeometry([square(25, 25, 75, 75)], [], gf)])
     assert holed.area == 7500d            : "expected 7500 after subtraction, got ${holed.area}"
     assert holed.getNumInteriorRing() == 1 : "expected 1 interior ring, got ${holed.getNumInteriorRing()}"
     def elsewhere = buildAreaGeometry([square(500, 500, 600, 600)], [], gf)
-    assert subtractExcludes(outer, [elsewhere]).area == 10000d : "non-contained Exclude must not subtract"
+    assert subtractHoles(outer, [elsewhere]).area == 10000d : "non-contained hole must not subtract"
+    def edge = buildAreaGeometry([square(60, 60, 160, 160)], [], gf)
+    assert subtractHoles(outer, [edge]).area == 10000d : "a hole centred outside must not cut"
+    // A hole carries its polygon's class; an Exclude object that was pushed carries its own
+    assert isPolygonHole(["qupath:class": "Stroma"]) && isPolygonHole(["qupath:is-annotation": "true"])
+    assert !isPolygonHole([:]) && !isPolygonHole(["qupath:class": "Exclude", "qupath:is-annotation": "true"])
     // Interior rings carried inside one ROI (base-script convention) also survive
     assert buildAreaGeometry([square(0, 0, 100, 100)], [square(25, 25, 75, 75)], gf).area == 7500d
 
@@ -114,6 +126,15 @@ if (scriptArgs.contains('--selftest')) {
     def bowtie = [[0, 0], [20, 0], [5, 15], [15, 15]].collect { new Coordinate(it[0] as double, it[1] as double) } as Coordinate[]
     assert Math.abs(buildAreaGeometry([bowtie], [], gf).area - 125d) < 1e-6 :
         "self-crossing outline lost a loop, area ${buildAreaGeometry([bowtie], [], gf).area}"
+
+    // Batch CSV: header, link or bare ID, either column order, quotes, and each kind of mistake
+    def fakeUrl = { String u -> def m = u =~ /^https:\/\/(\w+)\/.*slide=(\d+)/
+        m.find() ? [host: m.group(1), baseUrl: "https://" + m.group(1), imageId: m.group(2)] : [:] }
+    def good = parseBatchCsv('\uFEFFName,Link\r\nA-1,https://srv/#?slide=12\r\n34,"B, two"\r\n,\r\n', fakeUrl)
+    assert good.problems == [] && good.rows*.name == ["A-1", "B, two"] && good.rows*.id == ["12", "34"] : "CSV: ${good}"
+    assert good.rows*.host == ["srv", null] : "CSV hosts: ${good}"
+    def bad = parseBatchCsv('1,a\n2,A\nx,y\n3,\n4,p/q', fakeUrl)
+    assert bad.rows.size() == 1 && bad.problems.size() == 4 : "CSV problems: ${bad}"
 
     // End-to-end: the exact OME-XML shape the Pageant push script emits, including the
     // ".hole." Shape IDs it keeps inside an Exclude ROI. Regression guard: those rings
@@ -150,6 +171,11 @@ if (scriptArgs.contains('--selftest')) {
       <Rectangle ID="Shape:4:0" X="225" Y="225" Width="50" Height="50" TheZ="0" TheT="0" Text="Exclude"/>
     </Union>
   </ROI>
+  <ROI ID="ROI-5" Name="Include">
+    <Union>
+      <Rectangle ID="Shape:5:0" X="30" Y="30" Width="10" Height="10" TheZ="0" TheT="0" Text="in hole"/>
+    </Union>
+  </ROI>
   <ROI ID="ROI-0-exclude" Name="Exclude">
     <Union>
       <Polygon ID="Shape:0:0.hole.0.0" Points="25,25 75,25 75,75 25,75" TheZ="0" TheT="0"/>
@@ -173,12 +199,13 @@ if (scriptArgs.contains('--selftest')) {
 </OME>'''
     def h = new qupath.lib.objects.hierarchy.PathObjectHierarchy()
     int n = importOmeXml(xml, h)
-    // The same ROIs without a <StructuredAnnotations> block must import too
+    // The same ROIs without a <StructuredAnnotations> block must import too. The pushed hole
+    // then looks hand-drawn, so it becomes an Exclude object.
     xml.text = xml.text.replaceAll(/(?s)<StructuredAnnotations>.*<\/StructuredAnnotations>/, "")
     int nBare = importOmeXml(xml, new qupath.lib.objects.hierarchy.PathObjectHierarchy())
     xml.delete()
-    assert nBare == 4 : "expected 4 objects without StructuredAnnotations, got ${nBare}"
-    assert n == 4 : "expected 4 objects (merged exterior, point, rotated rect, core), got ${n}"
+    assert nBare == 7 : "expected 7 objects without StructuredAnnotations, got ${nBare}"
+    assert n == 6 : "expected 6 objects (merged exterior, point, rotated rect, core, Exclude, in hole), got ${n}"
     def all = h.getAllObjects(false).findAll { it.hasROI() }
     def obj = all.find { it.getName() == "region A" }
     def g = obj.getROI().getGeometry()
@@ -197,9 +224,11 @@ if (scriptArgs.contains('--selftest')) {
     assert pt.pathClass == null  : "generic ROI name leaked into a class: ${pt.pathClass?.name}"
     assert pt.getName() == "dot 1" : "shape Text must become the name, got ${pt.getName()}"
 
-    // A rectangle Exclude is cut out of a rectangle Include, and is not an object itself
+    // A hand-drawn Exclude is an object of its own, and leaves the region under it alone
     def core = all.find { it.getName() == "core" }
-    assert core?.getROI()?.getArea() == 7500d : "rectangle Exclude not cut, area ${core?.getROI()?.getArea()}"
+    assert core?.getROI()?.getArea() == 10000d : "Include was changed, area ${core?.getROI()?.getArea()}"
+    def excl = all.findAll { it.pathClass?.name == "Exclude" }
+    assert excl.size() == 1 && excl[0].getROI().getArea() == 2500d && excl[0].getName() == "Exclude" : "Exclude: ${excl}"
 
     // Shape Transform: x' = A00*x + A01*y + A02, y' = A10*x + A11*y + A12. A 90° turn
     // plus x+100 maps the 10x20 rect to x in [80,100], y in [0,10]; a transposed
@@ -559,13 +588,6 @@ if (argAfter('--id')) {
     return
 }
 
-def hierarchy = QP.getCurrentHierarchy()
-if (hierarchy == null) {
-    Dialogs.showErrorMessage("No image", "Open an image in QuPath to receive the ROIs.")
-    return
-}
-
-// ── Step 2: Extract server + image ID ─────────────────────────────────────────
 // ==== SHARED BEGIN omero-url — keep identical in push/pull scripts (check_shared.py) ====
 def parseOmeroUrl = { String urlStr ->
     def result = [host: null, baseUrl: null, imageId: null]
@@ -595,40 +617,91 @@ def parseOmeroUrl = { String urlStr ->
 }
 // ==== SHARED END omero-url ====
 
+// ── Batch: a CSV of images → one GeoJSON each (ADR-029) ───────────────────────
+// Click Run with no image open, or headless: --batch <images.csv> --out <folder>.
+// batch stays null when pulling into the open image.
+def hierarchy = QP.getCurrentHierarchy()
+boolean headless = argAfter('--batch') != null
+def batch  = null
+def outDir = null
+if (headless || hierarchy == null) {
+    if (!headless && qupath.lib.gui.QuPathGUI.getInstance() == null)
+        throw new IllegalStateException("No image open. Use --batch <images.csv> --out <folder>, --id or --file.")
+    if (headless && !argAfter('--out')) throw new IllegalArgumentException("--batch needs --out <folder>")
+    if (!headless && !Dialogs.showConfirmDialog("No image open: pull a batch?",
+            "Pull the ROIs of many OMERO images into GeoJSON files.\n\n" +
+            "Next, choose a CSV with one image per line (an output name and an OMERO link or\n" +
+            "image ID), then the output folder. Images that already have a GeoJSON there are skipped.\n\n" +
+            "To pull into an image instead, cancel and open it first.")) return
 
-def server      = QP.getCurrentServer()
-def imageUriStr = server?.getURIs()?.first()?.toString() ?: ""
-def parsed      = parseOmeroUrl(imageUriStr)
-def omeroHost    = parsed.host
-def omeroBaseUrl = parsed.baseUrl
-def imageId      = parsed.imageId
-
-// Always confirm: the target image ID decides which ROIs land in this QuPath image,
-// and a wrong ID silently imports another slide's annotations.
-def urlField  = new TextField(imageUriStr)
-urlField.setPrefWidth(440)
-urlField.setPromptText("https://omero.server.com/pathviewer/viewer/#?slide=2161771")
-def hostField = new TextField(omeroHost ?: "")
-def idField   = new TextField(imageId   ?: "")
-def clearFirst = new CheckBox("Delete existing objects in this image first")
-def vbox = new VBox(6,
-    new Label("OMERO image URL (paste to auto-fill host + image ID):"), urlField,
-    new Label("OMERO web host (override, e.g. omero.hms.harvard.edu — not the ICE host):"), hostField,
-    new Label("Image ID (override):"),           idField,
-    clearFirst)
-vbox.setPadding(new Insets(10))
-if (!Dialogs.showConfirmDialog("Pull ROIs from OMERO image", vbox)) return
-
-if (urlField.text.trim()) {
-    def p = parseOmeroUrl(urlField.text.trim())
-    if (p.host)    { omeroHost = p.host; omeroBaseUrl = p.baseUrl }
-    if (p.imageId) { imageId   = p.imageId }
+    def csv = headless ? new File(argAfter('--batch')) :
+        FileChoosers.promptForFile("CSV of OMERO images", FileChoosers.createExtensionFilter("CSV files", "*.csv", "*.tsv", "*.txt"))
+    if (csv == null) return
+    batch = parseBatchCsv(csv.getText("UTF-8"), parseOmeroUrl)
+    // The session cache holds one server (ADR-028)
+    def hosts = batch.rows*.host.findAll { it }.unique()
+    if (hosts.size() > 1) batch.problems << "links to more than one server: ${hosts.join(', ')}"
+    if (!batch.rows && !batch.problems) batch.problems << "no images found"
+    if (batch.problems) {
+        def text = "Nothing was pulled. Fix ${csv.name} first:\n" + batch.problems.take(20).join("\n")
+        if (headless) throw new IllegalArgumentException(text)
+        Dialogs.showErrorMessage("Problems in the CSV", text)
+        return
+    }
+    outDir = headless ? new File(argAfter('--out')) :
+        FileChoosers.promptForDirectory("Folder for the GeoJSON files", csv.absoluteFile.parentFile)
+    if (outDir == null) return
+    outDir.mkdirs()
 }
-if (hostField.text.trim()) {
-    omeroHost    = hostField.text.trim()
-    omeroBaseUrl = "https://" + omeroHost
+
+// ── Step 2: Which server and image ────────────────────────────────────────────
+def omeroHost    = null
+def omeroBaseUrl = null
+def imageId      = null
+def clearFirst   = null
+if (batch) {
+    def linked = batch.rows.find { it.host }
+    omeroHost = linked?.host ?: (headless ? cacheWebHost :
+        Dialogs.showInputDialog("OMERO web host", "The CSV has image IDs but no links. OMERO web host:", cacheWebHost)?.trim())
+    omeroBaseUrl = linked?.baseUrl ?: "https://" + omeroHost
+    imageId = "(${batch.rows.size()} images)"
+    if (headless && (cacheWebHost != omeroHost || !cachedProps.getProperty("session_key")))
+        throw new IllegalStateException("No cached login for ${omeroHost} — run this script once inside QuPath to log in.")
+} else {
+    def server      = QP.getCurrentServer()
+    def imageUriStr = server?.getURIs()?.first()?.toString() ?: ""
+    def parsed      = parseOmeroUrl(imageUriStr)
+    omeroHost    = parsed.host
+    omeroBaseUrl = parsed.baseUrl
+    imageId      = parsed.imageId
+
+    // Always confirm: the target image ID decides which ROIs land in this QuPath image,
+    // and a wrong ID silently imports another slide's annotations.
+    def urlField  = new TextField(imageUriStr)
+    urlField.setPrefWidth(440)
+    urlField.setPromptText("https://omero.server.com/pathviewer/viewer/#?slide=2161771")
+    def hostField = new TextField(omeroHost ?: "")
+    def idField   = new TextField(imageId   ?: "")
+    clearFirst = new CheckBox("Delete existing objects in this image first")
+    def vbox = new VBox(6,
+        new Label("OMERO image URL (paste to auto-fill host + image ID):"), urlField,
+        new Label("OMERO web host (override, e.g. omero.hms.harvard.edu — not the ICE host):"), hostField,
+        new Label("Image ID (override):"),           idField,
+        clearFirst)
+    vbox.setPadding(new Insets(10))
+    if (!Dialogs.showConfirmDialog("Pull ROIs from OMERO image", vbox)) return
+
+    if (urlField.text.trim()) {
+        def p = parseOmeroUrl(urlField.text.trim())
+        if (p.host)    { omeroHost = p.host; omeroBaseUrl = p.baseUrl }
+        if (p.imageId) { imageId   = p.imageId }
+    }
+    if (hostField.text.trim()) {
+        omeroHost    = hostField.text.trim()
+        omeroBaseUrl = "https://" + omeroHost
+    }
+    if (idField.text.trim()) imageId = idField.text.trim()
 }
-if (idField.text.trim()) imageId = idField.text.trim()
 
 if (!omeroHost || !imageId) {
     Dialogs.showErrorMessage("Missing info", "Server host and Image ID are required.")
@@ -756,6 +829,101 @@ if (!omeroKey) {
 }
 // ==== SHARED END credentials ====
 
+// ── Batch run ─────────────────────────────────────────────────────────────────
+if (batch) {
+    if (!omeroKey && !omeroPass) {
+        Dialogs.showErrorMessage("Authentication error", "No session key or password available — cannot export.")
+        return
+    }
+    def fileFor = { row, String ext -> new File(outDir, row.name + ext) }
+    def todo    = batch.rows.findAll { fileFor(it, ".geojson").length() == 0 }
+    def counts  = [:]   // name → objects written
+    def failed  = [:]   // name → reason
+    def notRun  = []
+    println("Batch: ${todo.size()} image(s) to pull, ${batch.rows.size() - todo.size()} already in ${outDir}")
+
+    def export = { row, String iceHost, boolean mayAsk ->
+        def xml = fileFor(row, ".ome.xml")
+        xml.delete()
+        (mayAsk ? runWithIceRetry : runRoitool).call("export", iceHost,
+            roitoolAuthArgs(omeroKey, omeroUser, row.id, xml.absolutePath), omeroKey ? null : omeroPass)
+    }
+    // Converts one finished export; returns the roitool failure, or null
+    def finish = { row, Map result ->
+        def failure = roitoolFailure(result)
+        try {
+            if (failure) throw new IllegalStateException(failure == "auth" ? "login expired, or no access to this image" :
+                failure == "failed" ? "roitool: " + (result.output.readLines().findAll { it.trim() } ?: ["no output"]).last().trim().take(200) :
+                failure)
+            def h = new qupath.lib.objects.hierarchy.PathObjectHierarchy()
+            counts[row.name] = importOmeXml(fileFor(row, ".ome.xml"), h)
+            // Rename when complete, so an interrupted run cannot leave half a file that a rerun skips
+            def part = fileFor(row, ".part.geojson")
+            QP.exportObjectsToGeoJson(h.getAllObjects(false).findAll { it.hasROI() }, part.absolutePath, "FEATURE_COLLECTION")
+            java.nio.file.Files.move(part.toPath(), fileFor(row, ".geojson").toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        } catch (Exception e) {
+            counts.remove(row.name)
+            failed[row.name] = e.message ?: e.toString()
+        }
+        println("[${counts.size() + failed.size()}/${todo.size()}] ${row.name} (image ${row.id}): " +
+            (failed[row.name] ? "FAILED, ${failed[row.name]}" : "${counts[row.name]} object(s)"))
+        return failure
+    }
+
+    // One rejected image may just be private; three in a row means the login expired
+    int rejected = 0, next = 0
+    def iceHost  = omeroIceHost
+    // One at a time until an image gets through: settles the ICE host and proves the login
+    boolean ready = false
+    while (!ready && rejected < 3 && next < todo.size()) {
+        def result  = export(todo[next], iceHost, !headless)
+        def failure = finish(todo[next++], result)
+        if (failure == "ice-unreachable") {
+            if (headless) throw new IllegalStateException("Cannot reach ICE server ${result.iceHost}:${OMERO_PORT} — " +
+                "run this script inside QuPath once to set the ICE host.")
+            reportRoitoolFailure(failure, result, "Export", omeroUser, omeroKey != null)
+            return
+        }
+        iceHost = result.iceHost
+        if (failure == "auth") rejected++
+        else { ready = true; rejected = 0; saveCache(iceHost, omeroUser, omeroKey) }
+    }
+
+    def rest = todo.drop(next)
+    def stop = new java.util.concurrent.atomic.AtomicBoolean(rejected == 3)
+    def pool = java.util.concurrent.Executors.newFixedThreadPool(BATCH_PARALLEL)
+    try {
+        def exports = rest.collect { row ->
+            pool.submit({ stop.get() ? null : export(row, iceHost, false) } as java.util.concurrent.Callable)
+        }
+        rest.eachWithIndex { row, i ->
+            def r = exports[i].get()
+            if (r == null) { notRun << row.name; return }
+            rejected = finish(row, r) == "auth" ? rejected + 1 : 0
+            if (rejected == 3) stop.set(true)
+        }
+    } finally {
+        stop.set(true)
+        pool.shutdownNow()
+    }
+    // Ask for a login next time if it expired, or if nothing got through to prove it still works
+    if (notRun || (rejected && !counts)) saveCache(iceHost, omeroUser, "")
+
+    def empty   = counts.findAll { it.value == 0 }.keySet()
+    def summary = "Pulled ${counts.size()}, already there ${batch.rows.size() - todo.size()}, failed ${failed.size()}" +
+        (notRun ? ", not run ${notRun.size()}" : "") + ".\nFolder: ${outDir}" +
+        (empty  ? "\n\nNo ROIs (or no such image): ${empty.join(', ')}" : "") +
+        (failed ? "\n\nFailed:\n" + failed.take(20).collect { k, v -> "${k}: ${v}" }.join("\n") : "") +
+        (notRun ? "\n\nThe login probably expired. Run again to log in and pull the rest." :
+         failed ? "\n\nRun again to retry the failed images." : "")
+    println(summary)
+    if (headless) { if (failed || notRun) throw new IllegalStateException("Batch incomplete, see the summary above") }
+    else if (failed || notRun) Dialogs.showErrorMessage("Batch pull incomplete", summary)
+    else Dialogs.showMessageDialog("Batch pull finished", summary)
+    return
+}
+
 // ── Step 4: Export from OMERO via roitool subprocess ──────────────────────────
 def tempXml = File.createTempFile("omero_rois_", ".ome.xml")
 tempXml.deleteOnExit()
@@ -808,8 +976,8 @@ try {
 int importOmeXml(File xmlFile, hierarchy) {
     def omexml = new ServiceFactory().getInstance(OMEXMLService).createOMEXMLMetadata(xmlFile.getText("UTF-8"))
     int roiCount = omexml.getROICount()
-    if (roiCount < 1) { print("No ROIs found in OME-XML."); return 0 }
-    print("OME-XML contains ${roiCount} ROI(s)")
+    if (roiCount < 1) { println("No ROIs found in OME-XML."); return 0 }
+    println("OME-XML contains ${roiCount} ROI(s)")
 
     // MapAnnotation IDs are not list indices once "-exclude" ROIs are interleaved,
     // so resolve AnnotationRef → index by ID rather than by parsing the number out.
@@ -820,7 +988,7 @@ int importOmeXml(File xmlFile, hierarchy) {
 
     def gf = GeometryTools.getDefaultFactory()
     def pending  = []   // [geometry, plane, props, pathClass, locked, color] for area ROIs
-    def excludes = []   // geometries to subtract (ADR-017)
+    def holes    = []   // polygon holes the push script wrote as Exclude ROIs (ADR-017)
     def objects  = []
 
     for (int roiIdx = 0; roiIdx < roiCount; roiIdx++) {
@@ -835,39 +1003,31 @@ int importOmeXml(File xmlFile, hierarchy) {
         def roiName = omexml.getROIName(roiIdx)
         def parsedShapes = readShapes(omexml, roiIdx, gf)
 
-        // Interior rings live either in a separate "Exclude" ROI (Pageant) or as
-        // ".hole." shapes inside this Union (base script) — handle both.
-        if ("Exclude".equalsIgnoreCase(roiName)) {
-            // The push script keeps ".hole." in the Shape IDs of an Exclude ROI, so
-            // readShapes files them as holes — but within this ROI they are its own
-            // exteriors: they describe the region to cut out.
-            def rings = parsedShapes.exteriors + parsedShapes.holes
-            if (rings) excludes << buildAreaGeometry(rings, [], gf)
-            // PathViewer users also draw Excludes as rectangles and ellipses
-            parsedShapes.others.findAll { it.roi.isArea() }.each { excludes << it.roi.getGeometry() }
+        // The push script's ".hole." Shape IDs only mean something next to the outline they
+        // belong to. In an Exclude ROI without an outline, those shapes are the outline.
+        boolean isExclude = "Exclude".equalsIgnoreCase(roiName)
+        def exteriors = parsedShapes.exteriors, rings = parsedShapes.holes
+        if (isExclude && !exteriors) { exteriors = rings; rings = [] }
+
+        if (isExclude && isPolygonHole(props)) {
+            if (exteriors) holes << buildAreaGeometry(exteriors, rings, gf)
             continue
-        } else if (parsedShapes.exteriors) {
-            pending << [geom: buildAreaGeometry(parsedShapes.exteriors, parsedShapes.holes, gf),
+        }
+        if (exteriors)
+            pending << [geom: buildAreaGeometry(exteriors, rings, gf),
                         plane: parsedShapes.plane, props: props,
                         roiName: roiName, color: parsedShapes.color, locked: parsedShapes.locked,
                         text: parsedShapes.text]
-        }
 
-        // Other shapes map one-to-one onto objects. Rectangles and ellipses can have
-        // Excludes cut out of them; lines and points cannot.
+        // Other shapes map one-to-one onto objects; no hole semantics apply.
         parsedShapes.others.each { s ->
-            if (s.roi.isArea())
-                pending << [geom: s.roi.getGeometry(), roi: s.roi, plane: parsedShapes.plane, props: props,
-                            roiName: roiName, color: s.color, locked: s.locked, text: s.text]
-            else objects << makeObject(s.roi, props, roiName, s.color, s.locked, s.text)
+            objects << makeObject(s.roi, props, roiName, s.color, s.locked, s.text)
         }
     }
 
-    // Subtract Exclude geometries from whichever object spatially contains them
+    // Put the holes back into the polygons they came from
     pending.each { p ->
-        def geom = subtractExcludes(p.geom, excludes)
-        // Nothing cut: keep the original ROI, so a rectangle stays a rectangle
-        def roi  = p.roi && geom.is(p.geom) ? p.roi : GeometryTools.geometryToROI(geom, p.plane)
+        def roi = GeometryTools.geometryToROI(subtractHoles(p.geom, holes), p.plane)
         objects << makeObject(roi, p.props, p.roiName, p.color, p.locked, p.text)
     }
 
@@ -1020,15 +1180,22 @@ Geometry buildAreaGeometry(List exteriors, List holes, GeometryFactory gf) {
 }
 
 /**
- * Inverts the Pageant Exclude convention (ADR-017): subtracts each Exclude geometry
- * that this geometry spatially covers. Association is spatial, exactly as Pageant
- * resolves it, so it is only reliable for non-overlapping annotations.
+ * An "Exclude" ROI is either a polygon's hole, split off by the push script for Pageant
+ * (ADR-017), or a region of its own, kept as an object with class Exclude (ADR-030). Only the
+ * push script writes qupath:* pairs, and it gives a hole the class of the polygon it came from.
  */
-Geometry subtractExcludes(Geometry geom, List excludes) {
+boolean isPolygonHole(Map props) {
+    return props.keySet().any { it.toString().startsWith("qupath:") } &&
+        !"Exclude".equalsIgnoreCase(props["qupath:class"] as String)
+}
+
+/**
+ * Cuts holes out of the polygon they came from. Nothing links the two, so a hole is matched to
+ * the polygons that cover its centre, which is only reliable if annotations do not overlap.
+ */
+Geometry subtractHoles(Geometry geom, List holes) {
     def result = geom
-    excludes.each { ex ->
-        if (result.covers(ex.getInteriorPoint())) result = result.difference(ex)
-    }
+    holes.each { if (result.covers(it.getInteriorPoint())) result = result.difference(it) }
     return result
 }
 
@@ -1038,7 +1205,9 @@ PathObject makeObject(roi, Map props, String roiName, Integer color, Boolean loc
     if (roi == null || roi.isEmpty()) return null
 
     def className = props["qupath:class"] ?: props["class"]
-    if (className == null && roiName != null && !"Exclude".equalsIgnoreCase(roiName)
+    if (className == null && "Exclude".equalsIgnoreCase(roiName))
+        className = "Exclude"   // one spelling, so it is one class
+    if (className == null && roiName != null
             && !GENERIC_ROI_NAMES.any { it.equalsIgnoreCase(roiName) })
         className = roiName
     def pathClass = className ? PathClass.fromString(className as String,
@@ -1061,4 +1230,29 @@ PathObject makeObject(roi, Map props, String roiName, Integer color, Boolean loc
             obj.getMetadata().put(k.toString().substring("qupath:metadata:".length()), v as String)
     }
     return obj
+}
+
+/**
+ * Reads a batch list: one image per line, with an OMERO link (or bare image ID) in one column
+ * and the output name in the first other column. A first line without an image is a header.
+ * Returns [rows: [[name, id, host, baseUrl]], problems: [text]].
+ */
+Map parseBatchCsv(String text, Closure parseUrl) {
+    def rows = [], problems = [], seen = [:]
+    text.replace("\uFEFF", "").readLines().eachWithIndex { line, i ->
+        def cells = (line.split(/[,\t](?=(?:[^"]*"[^"]*")*[^"]*$)/, -1) as List)
+            .collect { it.trim().replaceAll(/^"|"$/, "").trim() }
+        if (!cells.any()) return
+        int at = cells.findIndexOf { parseUrl(it).imageId }
+        if (at < 0) at = cells.findIndexOf { it ==~ /\d+/ }
+        if (at < 0) { if (i > 0) problems << "line ${i + 1}: no OMERO link or image ID"; return }
+        def name = cells.withIndex().find { c, k -> c && k != at }?.first()
+        if (!name) { problems << "line ${i + 1}: no output name"; return }
+        if (name =~ /[\\\/:*?"<>|]/ || name.startsWith(".")) { problems << "line ${i + 1}: '${name}' cannot be a file name"; return }
+        if (seen[name.toLowerCase()]) { problems << "line ${i + 1}: '${name}' is already used on line ${seen[name.toLowerCase()]}"; return }
+        seen[name.toLowerCase()] = i + 1
+        def url = parseUrl(cells[at])
+        rows << [name: name, id: url.imageId ?: cells[at], host: url.host, baseUrl: url.baseUrl]
+    }
+    return [rows: rows, problems: problems]
 }
