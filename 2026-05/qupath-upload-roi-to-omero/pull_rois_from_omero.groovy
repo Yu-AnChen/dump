@@ -156,7 +156,11 @@ if (scriptArgs.contains('--selftest')) {
 </OME>'''
     def h = new qupath.lib.objects.hierarchy.PathObjectHierarchy()
     int n = importOmeXml(xml, h)
+    // The same ROIs without a <StructuredAnnotations> block must import too
+    xml.text = xml.text.replaceAll(/(?s)<StructuredAnnotations>.*<\/StructuredAnnotations>/, "")
+    int nBare = importOmeXml(xml, new qupath.lib.objects.hierarchy.PathObjectHierarchy())
     xml.delete()
+    assert nBare == 3 : "expected 3 objects without StructuredAnnotations, got ${nBare}"
     assert n == 3 : "expected 3 objects (merged exterior + 1 point + 1 rotated rect), got ${n}"
     def all = h.getAllObjects(false).findAll { it.hasROI() }
     def obj = all.find { it.getName() == "region A" }
@@ -789,7 +793,8 @@ int importOmeXml(File xmlFile, hierarchy) {
     // MapAnnotation IDs are not list indices once "-exclude" ROIs are interleaved,
     // so resolve AnnotationRef → index by ID rather than by parsing the number out.
     def annIdxById = [:]
-    int annCount = omexml.getMapAnnotationCount()
+    // getMapAnnotationCount() throws when the file has no <StructuredAnnotations>
+    int annCount = omexml.getRoot().getStructuredAnnotations() == null ? 0 : omexml.getMapAnnotationCount()
     for (int i = 0; i < annCount; i++) annIdxById[omexml.getMapAnnotationID(i)] = i
 
     def gf = GeometryTools.getDefaultFactory()

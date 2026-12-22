@@ -47,15 +47,16 @@ if (!inputs) throw new IllegalArgumentException("usage: -a <folder | file.ome.xm
 def xmls = inputs.collectMany { f ->
     f.directory ? (f.listFiles().findAll { it.name.endsWith(".ome.xml") }.sort { it.name }) : [f]
 }
-int failed = 0
+int failed = 0, skipped = 0
 xmls.each { xml ->
     def geojson = new File(xml.parentFile, xml.name.replaceAll(/\.ome\.xml$/, ".geojson"))
-    if (!geojson.exists()) { println "SKIP  ${xml.name}: no ${geojson.name}"; return }
+    if (!geojson.exists()) { skipped++; println "SKIP  ${xml.name}: no ${geojson.name}"; return }
     def problems = checkPair(xml, geojson)
     if (problems.ok) println "OK    ${xml.name}: ${problems.summary}"
     else { failed++; println "FAIL  ${xml.name}: ${problems.summary}"; problems.details.each { println "        ${it}" } }
 }
-println "${xmls.size() - failed}/${xmls.size()} pair(s) passed"
+int checked = xmls.size() - skipped
+println "${checked - failed}/${checked} pair(s) passed" + (skipped ? ", ${skipped} skipped (no GeoJSON)" : "")
 if (failed) throw new IllegalStateException("${failed} OME-XML/GeoJSON pair(s) failed")
 
 Map checkPair(File xmlFile, File geojsonFile) {
