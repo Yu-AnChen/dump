@@ -19,6 +19,8 @@
  *        - ROIs named "Exclude" become objects with class Exclude (ADR-030), except polygon
  *          holes from the push script, which go back into their polygon (ADR-017)
  *        - class, name and metadata of an uploaded object come from its description (ADR-032)
+ *        - a ROI on several Z/T planes becomes one object per plane; a text label, a named
+ *          point; a typed description, the object's description (ADR-034)
  *        - each shape's Transform is applied, e.g. PathViewer's rotated shapes (ADR-025)
  *   7. Cleans up the temp file
  *
@@ -212,6 +214,26 @@ if (scriptArgs.contains('--selftest')) {
     def env = rot.getROI().getGeometry().getEnvelopeInternal()
     assert [env.minX, env.maxX, env.minY, env.maxY] == [80d, 100d, 0d, 10d] :
         "Transform not applied correctly, envelope ${env}"
+
+    // Several planes, a text label, a typed description, and an edited one that no longer parses
+    def more = File.createTempFile("pull_selftest_", ".ome.xml")
+    more.text = '''<OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06">
+  <ROI ID="ROI:0" Name="Stack"><Union>
+    <Polygon ID="Shape:0:0" Points="0,0 10,0 10,10" TheZ="0"/><Polygon ID="Shape:0:1" Points="50,0 60,0 60,10" TheZ="3"/>
+    <Polygon ID="Shape:0:2" Points="70,0 80,0 80,10" TheZ="3"/></Union></ROI>
+  <ROI ID="ROI:1" Name="Annotation"><Union><Label ID="Shape:1:0" X="10" Y="20" TheZ="2" Text="note"/></Union></ROI>
+  <ROI ID="ROI:2" Name="Typed"><Union><Rectangle ID="Shape:2:0" X="0" Y="0" Width="5" Height="5"/></Union>
+    <Description>by a person</Description></ROI>
+  <ROI ID="ROI:3" Name="Edited"><Union><Rectangle ID="Shape:3:0" X="0" Y="0" Width="5" Height="5"/></Union>
+    <Description>qupath:{"qupath:class":"x</Description></ROI>
+</OME>'''
+    def h2 = new qupath.lib.objects.hierarchy.PathObjectHierarchy()
+    importOmeXml(more, h2); more.delete()
+    def got = h2.getAllObjects(false).findAll { it.hasROI() }.groupBy { it.pathClass?.name }
+    assert got["Stack"].collect { [it.getROI().getZ(), it.getROI().getArea()] }.sort { it[0] } == [[0, 50d], [3, 100d]] : "planes: ${got["Stack"]}"
+    assert got[null].size() == 1 && got[null][0].getName() == "note" && got[null][0].getROI().isPoint() && got[null][0].getROI().getZ() == 2 : "label: ${got[null]}"
+    assert got["Typed"][0].getDescription() == "by a person"
+    assert got["Edited"][0].getDescription() == 'qupath:{"qupath:class":"x'
 
     println "selftest OK"
     return
@@ -1003,8 +1025,12 @@ int importOmeXml(File xmlFile, hierarchy) {
 
     // What the push script knew about each object. It is in the description because exports
     // drop the link between a ROI and its MapAnnotation (ADR-032). Empty for other ROIs.
-    def described = (0..<roiCount).collect { omexml.getROIDescription(it) }.collect {
-        it?.startsWith("qupath:{") ? new com.google.gson.Gson().fromJson(it.substring(7), Map) : [:] }
+    // A description a person typed, or edited until it cannot be read, is kept as text.
+    def described = (0..<roiCount).collect { omexml.getROIDescription(it)?.trim() }.collect {
+        if (it?.startsWith("qupath:{"))
+            try { return new com.google.gson.Gson().fromJson(it.substring(7), Map) }
+            catch (com.google.gson.JsonParseException e) { println("Unreadable qupath description, kept as text: ${it.take(60)}") }
+        it ? ["qupath:metadata:ANNOTATION_DESCRIPTION": it] : [:] }
     def links = described*.get("qupath:link") as Set
 
     for (int roiIdx = 0; roiIdx < roiCount; roiIdx++) {
@@ -1018,21 +1044,22 @@ int importOmeXml(File xmlFile, hierarchy) {
         if (props["qupath:hole-of"]) {
             // If its polygon was deleted in OMERO, what is left is an Exclude like any other
             if (props["qupath:hole-of"] in links && "Exclude".equalsIgnoreCase(roiName)) {
-                holesOf.computeIfAbsent(props["qupath:hole-of"], { [] }).addAll(exteriors)
+                holesOf.computeIfAbsent(props["qupath:hole-of"], { [] }).addAll(exteriors*.ring)
                 continue
             }
             props = [:]
         }
-        if (exteriors)
-            pending << [exteriors: exteriors, rings: rings,
-                        plane: parsedShapes.plane, props: props,
+        // A QuPath object is on one plane, so a ROI drawn on several becomes one object for each
+        exteriors.groupBy { it.plane }.each { plane, onPlane ->
+            pending << [exteriors: onPlane*.ring, rings: rings, plane: plane, props: props,
                         roiName: roiName, color: parsedShapes.color, locked: parsedShapes.locked,
                         text: parsedShapes.text]
+        }
 
         // Points of one uploaded object stay together
         if (link && parsedShapes.others.size() > 1 && parsedShapes.others.every { it.roi.isPoint() }) {
             def pts = parsedShapes.others
-            pts[0].roi = ROIs.createPointsROI(pts.collectMany { it.roi.getAllPoints() }, parsedShapes.plane)
+            pts[0].roi = ROIs.createPointsROI(pts.collectMany { it.roi.getAllPoints() }, pts[0].roi.getImagePlane())
             parsedShapes.others = [pts[0]]
         }
         // Other shapes map one-to-one onto objects; no hole semantics apply.
@@ -1055,11 +1082,11 @@ int importOmeXml(File xmlFile, hierarchy) {
 
 /**
  * Pulls every shape of one OME ROI apart into area geometry rings and non-area ROIs.
- * Returns [exteriors: List<Coordinate[]>, holes: List<Coordinate[]>, others: List,
- *          plane: ImagePlane, color: Integer, locked: Boolean]
+ * Returns [exteriors: List<[ring: Coordinate[], plane: ImagePlane]>, holes: List<Coordinate[]>,
+ *          others: List, color: Integer, locked: Boolean, text: String]
  */
 Map readShapes(omexml, int roiIdx, GeometryFactory gf, Set holeShapes = []) {
-    def out = [exteriors: [], holes: [], others: [], plane: ImagePlane.getDefaultPlane(),
+    def out = [exteriors: [], holes: [], others: [],
                color: null, locked: null, text: null]
     int shapeCount = omexml.getShapeCount(roiIdx)
 
@@ -1067,7 +1094,7 @@ Map readShapes(omexml, int roiIdx, GeometryFactory gf, Set holeShapes = []) {
         def type = omexml.getShapeType(roiIdx, s)
         // Check the type before touching any getter: the accessors are per-type
         // (getPolygonTheC, ...), so an unmapped type would throw and abort the import.
-        if (!(type in ["Polygon", "Rectangle", "Ellipse", "Line", "Polyline", "Point"])) {
+        if (!(type in ["Polygon", "Rectangle", "Ellipse", "Line", "Polyline", "Point", "Label"])) {
             // Masks are not exported by roitool; anything else is unmapped.
             print("Skipping unsupported shape type: ${type}")
             continue
@@ -1080,7 +1107,6 @@ Map readShapes(omexml, int roiIdx, GeometryFactory gf, Set holeShapes = []) {
         int z = zVal == null ?  0 : zVal.numberValue.intValue()
         int t = tVal == null ?  0 : tVal.numberValue.intValue()
         def plane = c >= 0 ? ImagePlane.getPlaneWithChannel(c, z, t) : ImagePlane.getPlane(z, t)
-        out.plane = plane
         // Shape-level affine: maps shape coordinates into image coordinates (OME spec).
         // PathViewer stores rotated shapes this way; ignoring it leaves them unrotated
         // and offset.
@@ -1104,7 +1130,7 @@ Map readShapes(omexml, int roiIdx, GeometryFactory gf, Set holeShapes = []) {
                 if (coords.length < 3) break
                 if (at) coords = coords.collect { at.transform(it, new Coordinate()) } as Coordinate[]
                 if (s in holeShapes) out.holes << coords
-                else out.exteriors << coords
+                else out.exteriors << [ring: coords, plane: plane]
                 break
 
             case "Rectangle":
@@ -1138,12 +1164,12 @@ Map readShapes(omexml, int roiIdx, GeometryFactory gf, Set holeShapes = []) {
                 break
 
             case "Point":
-                out.others << [roi: ROIs.createPointsROI(
-                        omexml.getPointX(roiIdx, s), omexml.getPointY(roiIdx, s), plane),
+            case "Label":   // QuPath has no text object: a point with the text as its name (ADR-034)
+                out.others << [roi: ROIs.createPointsROI(get("X"), get("Y"), plane),
                     color: out.color, locked: out.locked, text: text]
                 break
         }
-        // A transformed rectangle/ellipse is no longer axis-aligned, so it becomes a polygon
+        // A rectangle/ellipse with a Transform becomes a polygon, even if it is not rotated (ADR-034)
         if (at) for (int i = othersBefore; i < out.others.size(); i++)
             out.others[i].roi = GeometryTools.geometryToROI(at.transform(out.others[i].roi.getGeometry()), plane)
     }

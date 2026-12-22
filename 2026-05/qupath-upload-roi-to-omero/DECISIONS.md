@@ -48,6 +48,7 @@ decision changes, add a new one and update the old one's status.
 - 031 · Outlines that cross themselves keep every loop
 - 032 · The ROI description carries what pull needs from push
 - 033 · Ask for the longest session the server allows
+- 034 · Which parts of the OME ROI schema are covered
 
 **Superseded or abandoned**
 
@@ -510,7 +511,8 @@ already reads OME-XML into QuPath. It was not reused:
 | Description starting with `qupath:` | Class, name, metadata, and which holes belong to which ROI (ADR-032) |
 | Shape `Text` | Object name, unless it is what push wrote — the inverse of ADR-014 |
 | ROI `Name` | Class, unless it is what push wrote, or generic (below) |
-| `Mask`, `Label` | Skipped with a log line; roitool does not export masks |
+| `Label` | A point named after the text (ADR-034) |
+| `Mask` | Skipped with a log line; roitool does not export masks |
 
 **The Exclude asymmetry — bug found in testing** (history: OMERO replaces Shape IDs, so ADR-032 no
 longer uses them)**:**
@@ -868,3 +870,31 @@ instead.
 - The key is no longer printed to the script log.
 
 **Trade-off:** anyone who can read `.omero_qupath_creds` can use the login for longer.
+
+---
+
+## ADR-034 · Which parts of the OME ROI schema are covered
+
+**Status:** Implemented in `pull_rois_from_omero.groovy` and `check_roi_conversion.groovy`. Compared with
+the 2016-06 schema; masks were left out of the comparison
+
+| In the schema | Pull | Why |
+|---|---|---|
+| Polygon, Polyline, Line, Point | Same type in QuPath | |
+| Rectangle, Ellipse | Same type, or a polygon if the shape has a `Transform` | See below |
+| Label | A point, named after the text | QuPath has no text object |
+| One ROI on several Z/T/C planes | One object per plane | A QuPath object is on one plane. They used to be merged onto the last one |
+| `TheZ` or `TheT` missing, meaning all planes | Plane 0 | Same thing on a single-plane image. Revisit for stacks |
+| ROI `Description` | The object's description | Unless it holds push's data (ADR-032). If that was edited until it no longer parses, it is kept as text |
+| `MarkerStart`, `MarkerEnd` | Lost | QuPath's own arrows survive a round trip, but do not show in PathViewer |
+| `FillRule="EvenOdd"` | Ignored; self-crossing outlines are filled (ADR-031) | Not seen in practice |
+| Fill, font, dash and line width | Ignored | Display only |
+| Annotations on a ROI or shape | Lost | roitool drops the links (ADR-032) |
+
+**Rectangles and ellipses stay polygons (accepted loss):**
+PathViewer writes a `Transform` on every rectangle and ellipse, even when it does nothing. In one batch of
+178, one was really rotated, 101 were only moved or scaled, and 76 were unchanged. All become polygons. We
+could keep the unrotated ones as they are, but the user of these scripts prefers polygons. An ellipse polygon has 100 sides and about 0.07% less area, and uploading it again makes it a polygon
+in OMERO too.
+
+**Check:** `check_roi_conversion.groovy` now also compares the plane and the description of every object.

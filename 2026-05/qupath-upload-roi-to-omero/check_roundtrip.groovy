@@ -36,7 +36,7 @@ def pullXml = { String xml -> def f = File.createTempFile("rtrip",".ome.xml"); f
   h.getAllObjects(false).findAll{it.hasROI()} as List }
 def sig = { o -> def r = o.getROI(); def g = r.isArea() ? r.getGeometry() : null
   int holes = 0; if (g) for (int i=0;i<g.numGeometries;i++) holes += g.getGeometryN(i).getNumInteriorRing()
-  "$${o.isDetection()?'det':'ann'} class=$${o.pathClass} name=$${o.getName()} $${g ? 'area='+Math.round(r.getArea())+' holes='+holes : r.getRoiName()+' n='+r.getNumPoints()}$${o.getMetadata() ? ' meta='+o.getMetadata() : ''}$${o.isCell()?' CELL':''}$${o.getMeasurements() ? ' meas='+o.getMeasurements() : ''}".toString() }
+  "$${o.isDetection()?'det':'ann'} class=$${o.pathClass} name=$${o.getName()} $${g ? 'area='+Math.round(r.getArea())+' holes='+holes : r.getRoiName()+' n='+r.getNumPoints()} z=$${r.getZ()} t=$${r.getT()}$${o.getMetadata() ? ' meta='+o.getMetadata() : ''}$${o.isCell()?' CELL':''}$${o.getMeasurements() ? ' meas='+o.getMeasurements() : ''}".toString() }
 def holed = { a, h -> a.difference(h) }
 def withMeta = { o -> o.getMetadata().put("note","x"); o }
 def cases = [
@@ -56,6 +56,7 @@ def cases = [
  "Detection"                                   : [det(sq(0,0,10,10), "Tumor")],
  "Metadata"                                    : [withMeta(ann(sq(0,0,10,10), "Tumor", "m"))],
  "Three points in one object"                  : [ann(ROIs.createPointsROI([new Point2(1,1),new Point2(2,2),new Point2(3,3)], plane), "Tumor", "p")],
+ "Description, Z and T"                        : [ann(ROIs.createRectangleROI(1, 2, 30, 40, ImagePlane.getPlane(5, 2)), "Tumor", "z").with { it.setDescription("my note"); it }],
  "Ellipse"                                     : [ann(ROIs.createEllipseROI(5,5,20,10,plane), "Tumor", "e")],
 ]
 

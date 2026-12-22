@@ -32,11 +32,13 @@ GEOMETRY = [
     Polyline:  ["Points"],
     Line:      ["X1", "Y1", "X2", "Y2"],
     Point:     ["X", "Y"],
+    Label:     ["X", "Y"],
 ]
+PLANE = ["TheZ", "TheT", "TheC"]   // missing: Z and T become 0, C stays unset
 APPLIED_ELEMENTS = ["Transform"]
 // Present in real exports and deliberately not geometry. Add to these only after
 // deciding the new item really does not move or reshape anything.
-IGNORED_ATTRIBUTES = ["ID", "Text", "TheZ", "TheT", "TheC", "Locked", "FillColor", "FillRule",
+IGNORED_ATTRIBUTES = ["ID", "Text", "Locked", "FillColor", "FillRule",
                       "StrokeColor", "StrokeWidth", "StrokeWidthUnit", "StrokeDashArray",
                       "FontFamily", "FontSize", "FontSizeUnit", "FontStyle", "MarkerStart", "MarkerEnd"]
 IGNORED_ELEMENTS = ["AnnotationRef"]
@@ -68,11 +70,12 @@ Map checkPair(File xmlFile, File geojsonFile) {
     def ome = new XmlSlurper(false, false).parse(xmlFile)
 
     // ── Expected objects, grouped as the converter is documented to (ADR-020) ──
-    def expected = []      // [label, geometry, isExclude]
+    def expected = []      // [label, geometry, isExclude, plane, description]
     def holesOf = [:].withDefault { [] }   // link → polygon holes the push script split off (ADR-032)
-    def merged = []        // [label, exteriors and rings, isExclude, link]
+    def merged = []        // [label, rings, isExclude, plane, description, link]
     def infoOf = { r -> def d = r.Description.text()
-        d.startsWith("qupath:{") ? new com.google.gson.Gson().fromJson(d.substring(7), Map) : [:] }
+        try { d.startsWith("qupath:{") ? new com.google.gson.Gson().fromJson(d.substring(7), Map) : [:] }
+        catch (com.google.gson.JsonParseException e) { [:] } }
     def links = ome.ROI.collect { infoOf(it)["qupath:link"] } as Set
     int empty = 0          // stray clicks: zero-size shapes, which the converter drops
     ome.ROI.each { roi ->
@@ -82,44 +85,53 @@ Map checkPair(File xmlFile, File geojsonFile) {
         if (info["qupath:hole-of"] && !isHole) info = [:]     // its polygon was deleted in OMERO
         // The current ROI name wins over the description if it was changed in OMERO
         def isExclude = (info && name == info["qupath:roi-name"] ? info["qupath:class"] : name)?.equalsIgnoreCase("Exclude") ?: false
-        def exteriors = [], points = []
+        def typed = info ? info["qupath:metadata:ANNOTATION_DESCRIPTION"] : (roi.Description.text().trim() ?: null)
+        def exteriors = [:].withDefault { [] }, points = [:].withDefault { [] }   // by plane
         roi.Union.children().each { s ->
             def type = s.name()
             if (!GEOMETRY.containsKey(type)) { details << "ROI '${roi.@Name}': unsupported shape ${type}"; return }
-            s.attributes().keySet().findAll { !(it in GEOMETRY[type]) && !(it in IGNORED_ATTRIBUTES) }
+            s.attributes().keySet().findAll { !(it in GEOMETRY[type]) && !(it in PLANE) && !(it in IGNORED_ATTRIBUTES) }
                 .each { details << "unhandled attribute ${type}@${it}" }
             s.children()*.name().findAll { !(it in APPLIED_ELEMENTS) && !(it in IGNORED_ELEMENTS) }
                 .each { details << "unhandled element ${type}/${it}" }
             def g = transformed(shapeGeometry(s, type, gf), s.Transform)
-            if (type != "Point" && (g.isEmpty() || g.getLength() == 0)) { empty++; return }
-            if (type == "Polygon") exteriors << g
-            else if (type == "Point" && info) points << g   // an upload keeps its points together
-            else expected << ["${roi.@Name} ${type}", g, isExclude]
+            def plane = PLANE.collect { a -> s."@${a}".text() ? s."@${a}".text() as int : (a == "TheC" ? -1 : 0) }
+            if (!(type in ["Point", "Label"]) && (g.isEmpty() || g.getLength() == 0)) { empty++; return }
+            if (type == "Polygon") exteriors[plane] << g
+            else if (type == "Point" && info) points[plane] << g   // an upload keeps its points together
+            else expected << ["${roi.@Name} ${type}", g, isExclude, plane, typed]
         }
-        if (points) expected << ["${roi.@Name} Points", gf.buildGeometry(points), isExclude]
-        if (isHole) holesOf[info["qupath:hole-of"]].addAll(exteriors)
-        else if (exteriors) merged << ["${roi.@Name} Polygon", exteriors, isExclude, info["qupath:link"]]
+        points.each { plane, gs -> expected << ["${roi.@Name} Points", gf.buildGeometry(gs), isExclude, plane, typed] }
+        exteriors.each { plane, gs ->
+            if (isHole) holesOf[info["qupath:hole-of"]].addAll(gs)
+            else merged << ["${roi.@Name} Polygon", gs, isExclude, plane, typed, info["qupath:link"]]
+        }
     }
-    merged.each { label, rings, isExclude, link ->
+    merged.each { label, rings, isExclude, plane, typed, link ->
         // Rings of an uploaded object nest without crossing, so even-odd gives holes and islands
         def area = link ? (rings + holesOf[link]).inject { a, b -> a.symDifference(b) } : gf.buildGeometry(rings).union()
-        if (!area.isEmpty()) expected << [label, area, isExclude]
+        if (!area.isEmpty()) expected << [label, area, isExclude, plane, typed]
     }
 
     // ── Match against the GeoJSON features ──
     def actual = PathIO.readObjects(geojsonFile.toPath())
-        .collect { [geom: it.getROI().getGeometry(), isExclude: it.pathClass?.name == "Exclude"] }
+        .collect { [geom: it.getROI().getGeometry(), isExclude: it.pathClass?.name == "Exclude",
+                    plane: it.getROI().with { r -> [r.getZ(), r.getT(), r.getC()] },
+                    typed: it.getMetadata()["ANNOTATION_DESCRIPTION"]] }
     if (actual.size() != expected.size())
         details << "expected ${expected.size()} object(s), GeoJSON has ${actual.size()}"
     double worst = 0
-    expected.each { label, Geometry g, boolean isExclude ->
+    expected.each { label, Geometry g, boolean isExclude, plane, typed ->
         if (!actual) return
         // Pair by bounding box (cheap), then measure the outline; a wrong pair can only fail
         def box = { Geometry a -> def e = a.getEnvelopeInternal(); [e.minX, e.minY, e.maxX, e.maxY] }
         def want = box(g)
-        def match = actual.min { [want, box(it.geom)].transpose().sum { a, b -> Math.abs(a - b) } }
+        def match = actual.min { [want, box(it.geom)].transpose().sum { a, b -> Math.abs(a - b) } +
+            (it.plane == plane ? 0 : 1) + (it.typed == typed ? 0 : 0.5d) }   // same outline: prefer the same plane
         def best = match.geom
         if (match.isExclude != isExclude) details << "${label}: class Exclude is ${isExclude ? 'missing' : 'wrong'} in the GeoJSON"
+        if (match.plane != plane) details << "${label}: Z/T/C is ${match.plane}, should be ${plane}"
+        if (match.typed != typed) details << "${label}: description is '${match.typed}', should be '${typed}'"
         double d = DiscreteHausdorffDistance.distance(g, best, 0.05)
         // Large curves are polygonised up to ~2 px apart here and in QuPath. Accept a difference
         // that is nowhere thicker than twice the tolerance; a real missing region is thicker.
@@ -155,7 +167,8 @@ Geometry shapeGeometry(s, String type, gf) {
             return GeometryFixer.fix(gf.createPolygon(c as Coordinate[]))
         case "Polyline": return gf.createLineString(pts() as Coordinate[])
         case "Line":     return gf.createLineString([new Coordinate(n("X1"), n("Y1")), new Coordinate(n("X2"), n("Y2"))] as Coordinate[])
-        case "Point":    return gf.createPoint(new Coordinate(n("X"), n("Y")))
+        case "Point":
+        case "Label":    return gf.createPoint(new Coordinate(n("X"), n("Y")))
     }
 }
 

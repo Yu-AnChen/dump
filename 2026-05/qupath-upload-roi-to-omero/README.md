@@ -65,7 +65,8 @@ the script log, and a summary at the end lists images without ROIs and any failu
 - **"No ROIs"** can also mean the image ID does not exist, so check any you did not expect.
 - All images in one CSV must be on the same server.
 
-Then check the result (see [Command line](#command-line)).
+Then check the result (see [Command line](#command-line)). The check needs each `.ome.xml` next to its
+`.geojson`.
 
 ## What to expect from downloaded ROIs
 
@@ -76,7 +77,12 @@ Then check the result (see [Command line](#command-line)).
 | ROI name | Class, except `Annotation`, PathViewer's default (see `GENERIC_ROI_NAMES`) |
 | Label on the shape | Object name |
 | Several polygons in one ROI | One object |
-| Rotated rectangle or ellipse | Polygon |
+| Rectangle or ellipse drawn in PathViewer | Usually a polygon, on purpose: about 0.07% less area for an ellipse, and no longer editable as one |
+| ROI drawn on several Z or T planes | One object per plane |
+| ROI without a Z or T (all planes) | On plane 0 |
+| Text label | A point, with the text as its name. Uploading it again makes it a point |
+| Description typed by a person | The object's description |
+| Arrowheads, fill, font and line style | Not kept |
 | Outline that crosses itself | Every loop is kept |
 | Zero-size shape (stray click) | Dropped |
 | Class, name and metadata from an upload | Restored. A ROI name or label changed in OMERO since then wins |
