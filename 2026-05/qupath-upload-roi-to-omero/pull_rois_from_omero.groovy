@@ -18,7 +18,7 @@
  *        - all polygon shapes of one OME ROI → ONE QuPath object (restores MultiPolygon)
  *        - ROIs named "Exclude" become objects with class Exclude (ADR-030), except polygon
  *          holes from the push script, which go back into their polygon (ADR-017)
- *        - MapAnnotation qupath:* pairs restore class, name, and metadata
+ *        - class, name and metadata of an uploaded object come from its description (ADR-032)
  *        - each shape's Transform is applied, e.g. PathViewer's rotated shapes (ADR-025)
  *   7. Cleans up the temp file
  *
@@ -105,21 +105,9 @@ if (scriptArgs.contains('--selftest')) {
         [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].collect { new Coordinate(it[0], it[1]) } as Coordinate[]
     }
 
-    // Geometry layer: a hole is subtracted only from the polygon around it
-    def outer = buildAreaGeometry([square(0, 0, 100, 100)], [], gf)
-    assert outer.area == 10000d : "exterior area ${outer.area}"
-    def holed = subtractHoles(outer, [buildAreaGeometry([square(25, 25, 75, 75)], [], gf)])
-    assert holed.area == 7500d            : "expected 7500 after subtraction, got ${holed.area}"
-    assert holed.getNumInteriorRing() == 1 : "expected 1 interior ring, got ${holed.getNumInteriorRing()}"
-    def elsewhere = buildAreaGeometry([square(500, 500, 600, 600)], [], gf)
-    assert subtractHoles(outer, [elsewhere]).area == 10000d : "non-contained hole must not subtract"
-    def edge = buildAreaGeometry([square(60, 60, 160, 160)], [], gf)
-    assert subtractHoles(outer, [edge]).area == 10000d : "a hole centred outside must not cut"
-    // A hole carries its polygon's class; an Exclude object that was pushed carries its own
-    assert isPolygonHole(["qupath:class": "Stroma"]) && isPolygonHole(["qupath:is-annotation": "true"])
-    assert !isPolygonHole([:]) && !isPolygonHole(["qupath:class": "Exclude", "qupath:is-annotation": "true"])
-    // Interior rings carried inside one ROI (base-script convention) also survive
-    assert buildAreaGeometry([square(0, 0, 100, 100)], [square(25, 25, 75, 75)], gf).area == 7500d
+    // Rings: a hole is cut from the smallest outline around it, so an island in a hole survives
+    assert buildAreaGeometry([square(0, 0, 100, 100)], [square(25, 25, 75, 75)], gf).with { [it.area, it.getNumInteriorRing()] } == [7500d, 1]
+    assert buildAreaGeometry([square(0, 0, 100, 100), square(40, 40, 60, 60)], [square(25, 25, 75, 75)], gf).area == 7900d
 
     // A hand-drawn outline that crosses itself keeps both loops: a bow-tie of two
     // triangles, 100 and 25 px². buffer(0) would silently drop the smaller one.
@@ -136,9 +124,7 @@ if (scriptArgs.contains('--selftest')) {
     def bad = parseBatchCsv('1,a\n2,A\nx,y\n3,\n4,p/q', fakeUrl)
     assert bad.rows.size() == 1 && bad.problems.size() == 4 : "CSV problems: ${bad}"
 
-    // End-to-end: the exact OME-XML shape the Pageant push script emits, including the
-    // ".hole." Shape IDs it keeps inside an Exclude ROI. Regression guard: those rings
-    // are the Exclude's own exteriors, not holes of it.
+    // End-to-end, in the form roitool really exports: OMERO's own IDs and no AnnotationRef
     def xml = File.createTempFile("pull_selftest_", ".ome.xml")
     xml.text = '''<?xml version="1.0" encoding="UTF-8"?>
 <OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06"
@@ -147,7 +133,7 @@ if (scriptArgs.contains('--selftest')) {
     <Union>
       <Polygon ID="Shape:0:0" Points="0,0 100,0 100,100 0,100" TheZ="0" TheT="0" Locked="true"/>
     </Union>
-    <AnnotationRef ID="MapAnnotation-0"/>
+    <Description>qupath:{"qupath:class":"Stroma","qupath:name":"region A","qupath:is-annotation":"true","qupath:is-detection":"false","qupath:metadata:note":"kept","qupath:link":"L0","qupath:roi-name":"Stroma","qupath:text":""}</Description>
   </ROI>
   <ROI ID="ROI-1" Name="Annotation">
     <Union>
@@ -173,38 +159,23 @@ if (scriptArgs.contains('--selftest')) {
   </ROI>
   <ROI ID="ROI-5" Name="Include">
     <Union>
-      <Rectangle ID="Shape:5:0" X="30" Y="30" Width="10" Height="10" TheZ="0" TheT="0" Text="in hole"/>
+      <Polygon ID="Shape:5:0" Points="25,25 75,25 75,75 25,75" TheZ="0" TheT="0" Text="in hole"/>
     </Union>
   </ROI>
   <ROI ID="ROI-0-exclude" Name="Exclude">
     <Union>
-      <Polygon ID="Shape:0:0.hole.0.0" Points="25,25 75,25 75,75 25,75" TheZ="0" TheT="0"/>
+      <Polygon ID="Shape:9:0" Points="25,25 75,25 75,75 25,75" TheZ="0" TheT="0"/>
     </Union>
-    <AnnotationRef ID="MapAnnotation-0-exclude"/>
+    <Description>qupath:{"qupath:hole-of":"L0"}</Description>
   </ROI>
-  <StructuredAnnotations>
-    <MapAnnotation ID="MapAnnotation-0">
-      <Value>
-        <M K="qupath:class">Stroma</M>
-        <M K="qupath:name">region A</M>
-        <M K="qupath:is-annotation">true</M>
-        <M K="qupath:is-detection">false</M>
-        <M K="qupath:metadata:note">kept</M>
-      </Value>
-    </MapAnnotation>
-    <MapAnnotation ID="MapAnnotation-0-exclude">
-      <Value><M K="qupath:class">Stroma</M></Value>
-    </MapAnnotation>
-  </StructuredAnnotations>
 </OME>'''
     def h = new qupath.lib.objects.hierarchy.PathObjectHierarchy()
     int n = importOmeXml(xml, h)
-    // The same ROIs without a <StructuredAnnotations> block must import too. The pushed hole
-    // then looks hand-drawn, so it becomes an Exclude object.
-    xml.text = xml.text.replaceAll(/(?s)<StructuredAnnotations>.*<\/StructuredAnnotations>/, "")
+    // Uploads made before ADR-032 have no description, so a hole looks like any other Exclude
+    xml.text = xml.text.replaceAll(/<Description>.*<\/Description>/, "")
     int nBare = importOmeXml(xml, new qupath.lib.objects.hierarchy.PathObjectHierarchy())
     xml.delete()
-    assert nBare == 7 : "expected 7 objects without StructuredAnnotations, got ${nBare}"
+    assert nBare == 7 : "expected 7 objects without descriptions, got ${nBare}"
     assert n == 6 : "expected 6 objects (merged exterior, point, rotated rect, core, Exclude, in hole), got ${n}"
     def all = h.getAllObjects(false).findAll { it.hasROI() }
     def obj = all.find { it.getName() == "region A" }
@@ -216,6 +187,9 @@ if (scriptArgs.contains('--selftest')) {
     assert obj.getMetadata()["note"] == "kept" : "metadata lost: ${obj.getMetadata()}"
     assert g.area == 7500d                  : "Exclude not re-subtracted: area ${g.area}"
     assert g.getNumInteriorRing() == 1      : "expected 1 hole, got ${g.getNumInteriorRing()}"
+
+    def inHole = all.find { it.getName() == "in hole" }
+    assert inHole?.getROI()?.getArea() == 2500d : "a region filling another object's hole must be left alone"
 
     // A PathViewer-style ROI: generic name must NOT become a class, and the label
     // must come from the shape's Text since there is no MapAnnotation.
@@ -737,6 +711,48 @@ def omeroPass = null
 // expired — hence the cached key may be stale even mid-browser-session.
 if (omeroKey) print("Using cached session key for user: ${omeroUser}")
 
+// Exchanges a fresh login for a session with the longest idle time the server allows a user
+// (default 100 min instead of 10). OMERO only allows this right after the password is given, so
+// it cannot be done later from the cached key. Runs as a subprocess: ICE can exit the JVM
+// (ADR-009). Returns the new session key, or null to stay on the normal session (ADR-033).
+def longerSession = { String iceHost, String key, String pass ->
+    def code = File.createTempFile("omero_session_", ".groovy")
+    try {
+        code.setText('''
+            def (host, port, key, pass) = System.in.readLines("UTF-8")
+            try {
+                def client = new omero.client(host, port as int)
+                def sf = client.createSession(key, key)
+                sf.detachOnDestroy()
+                sf.setSecurityPassword(pass)
+                def limit = null
+                try { limit = sf.configService.getConfigValue("omero.sessions.max_user_time_to_idle") } catch (Exception e) {}
+                long idle = limit ? limit as long : 6000000   // OMERO's default limit
+                def now = sf.sessionService.getSession(key)
+                if (idle > now.timeToIdle.value) {
+                    def s = sf.sessionService.createUserSession(now.timeToLive.value, idle, sf.adminService.eventContext.groupName)
+                    println "SESSION ${s.uuid.value} ${(long) (idle / 60000)}"
+                }
+            } catch (Throwable e) { println "FAILED ${e.class.simpleName}" }
+            System.exit(0)
+        ''', "UTF-8")
+        def groovyJar = new File(GroovyObject.protectionDomain.codeSource.location.toURI()).absolutePath
+        def proc = new ProcessBuilder([
+            new File(javaHome.toString(), isWindows ? "bin/java.exe" : "bin/java").absolutePath,
+            "-cp", groovyJar + File.pathSeparator + new File(toolLib, "*").absolutePath,
+            "groovy.ui.GroovyMain", code.absolutePath]*.toString()).redirectErrorStream(true).start()
+        proc.outputStream.withWriter("UTF-8") { it.write([iceHost, OMERO_PORT, key, pass].join("\n") + "\n") }
+        if (!proc.waitFor(30, TimeUnit.SECONDS)) proc.destroyForcibly().waitFor(5, TimeUnit.SECONDS)
+        def out = proc.inputStream.getText("UTF-8")
+        def m = out =~ /SESSION (\S+) (\d+)/
+        if (m.find()) { print("Login stays valid for ${m.group(2)} min of inactivity."); return m.group(1) }
+        print("Could not extend the login (${(out =~ /FAILED \w+/).with { it.find() ? it.group() : 'no answer' }}); it expires after the server's default idle time.")
+    } catch (Exception e) {
+        print("Could not extend the login (${e.class.simpleName}); it expires after the server's default idle time.")
+    } finally { code.delete() }
+    return null
+}
+
 // Prompt if no valid key, then exchange username+password for an ICE session key
 // via the OMERO JSON API login endpoint — so we never need to cache the password
 if (!omeroKey) {
@@ -796,7 +812,8 @@ if (!omeroKey) {
             def sessionMatch = (loginResp.body() =~ /"sessionUuid"\s*:\s*"([a-f0-9\-]{36})"/)
             if (sessionMatch.find()) {
                 omeroKey = sessionMatch.group(1)
-                print("Obtained ICE session key via web login: ${omeroKey}")
+                print("Logged in as ${omeroUser}.")
+                omeroKey = longerSession(omeroIceHost, omeroKey, omeroPass) ?: omeroKey
                 // Cache immediately so the next run skips the password prompt
                 saveCache(omeroIceHost, omeroUser, omeroKey)
                 print("Session key cached.")
@@ -979,46 +996,45 @@ int importOmeXml(File xmlFile, hierarchy) {
     if (roiCount < 1) { println("No ROIs found in OME-XML."); return 0 }
     println("OME-XML contains ${roiCount} ROI(s)")
 
-    // MapAnnotation IDs are not list indices once "-exclude" ROIs are interleaved,
-    // so resolve AnnotationRef → index by ID rather than by parsing the number out.
-    def annIdxById = [:]
-    // getMapAnnotationCount() throws when the file has no <StructuredAnnotations>
-    int annCount = omexml.getRoot().getStructuredAnnotations() == null ? 0 : omexml.getMapAnnotationCount()
-    for (int i = 0; i < annCount; i++) annIdxById[omexml.getMapAnnotationID(i)] = i
-
     def gf = GeometryTools.getDefaultFactory()
-    def pending  = []   // [geometry, plane, props, pathClass, locked, color] for area ROIs
-    def holes    = []   // polygon holes the push script wrote as Exclude ROIs (ADR-017)
+    def pending  = []   // [exteriors, rings, plane, props, pathClass, locked, color] for area ROIs
+    def holesOf  = [:]  // link → rings of the holes that belong to that ROI
     def objects  = []
 
+    // What the push script knew about each object. It is in the description because exports
+    // drop the link between a ROI and its MapAnnotation (ADR-032). Empty for other ROIs.
+    def described = (0..<roiCount).collect { omexml.getROIDescription(it) }.collect {
+        it?.startsWith("qupath:{") ? new com.google.gson.Gson().fromJson(it.substring(7), Map) : [:] }
+    def links = described*.get("qupath:link") as Set
+
     for (int roiIdx = 0; roiIdx < roiCount; roiIdx++) {
-        def props = [:]
-        int refCount = omexml.getROIAnnotationRefCount(roiIdx)
-        for (int r = 0; r < refCount; r++) {
-            def idx = annIdxById[omexml.getROIAnnotationRef(roiIdx, r)]
-            if (idx == null) continue
-            omexml.getMapAnnotationValue(idx).each { props[it.name] = it.value }
-        }
-
+        def props = described[roiIdx]
         def roiName = omexml.getROIName(roiIdx)
-        def parsedShapes = readShapes(omexml, roiIdx, gf)
+        def holeShapes = (props["qupath:hole-shapes"] ?: "").tokenize(",")*.toInteger() as Set
+        def parsedShapes = readShapes(omexml, roiIdx, gf, holeShapes)
 
-        // The push script's ".hole." Shape IDs only mean something next to the outline they
-        // belong to. In an Exclude ROI without an outline, those shapes are the outline.
-        boolean isExclude = "Exclude".equalsIgnoreCase(roiName)
         def exteriors = parsedShapes.exteriors, rings = parsedShapes.holes
-        if (isExclude && !exteriors) { exteriors = rings; rings = [] }
-
-        if (isExclude && isPolygonHole(props)) {
-            if (exteriors) holes << buildAreaGeometry(exteriors, rings, gf)
-            continue
+        def link = props["qupath:link"]
+        if (props["qupath:hole-of"]) {
+            // If its polygon was deleted in OMERO, what is left is an Exclude like any other
+            if (props["qupath:hole-of"] in links && "Exclude".equalsIgnoreCase(roiName)) {
+                holesOf.computeIfAbsent(props["qupath:hole-of"], { [] }).addAll(exteriors)
+                continue
+            }
+            props = [:]
         }
         if (exteriors)
-            pending << [geom: buildAreaGeometry(exteriors, rings, gf),
+            pending << [exteriors: exteriors, rings: rings,
                         plane: parsedShapes.plane, props: props,
                         roiName: roiName, color: parsedShapes.color, locked: parsedShapes.locked,
                         text: parsedShapes.text]
 
+        // Points of one uploaded object stay together
+        if (link && parsedShapes.others.size() > 1 && parsedShapes.others.every { it.roi.isPoint() }) {
+            def pts = parsedShapes.others
+            pts[0].roi = ROIs.createPointsROI(pts.collectMany { it.roi.getAllPoints() }, parsedShapes.plane)
+            parsedShapes.others = [pts[0]]
+        }
         // Other shapes map one-to-one onto objects; no hole semantics apply.
         parsedShapes.others.each { s ->
             objects << makeObject(s.roi, props, roiName, s.color, s.locked, s.text)
@@ -1027,7 +1043,8 @@ int importOmeXml(File xmlFile, hierarchy) {
 
     // Put the holes back into the polygons they came from
     pending.each { p ->
-        def roi = GeometryTools.geometryToROI(subtractHoles(p.geom, holes), p.plane)
+        def geom = buildAreaGeometry(p.exteriors, p.rings + (holesOf[p.props["qupath:link"]] ?: []), gf)
+        def roi = GeometryTools.geometryToROI(geom, p.plane)
         objects << makeObject(roi, p.props, p.roiName, p.color, p.locked, p.text)
     }
 
@@ -1041,7 +1058,7 @@ int importOmeXml(File xmlFile, hierarchy) {
  * Returns [exteriors: List<Coordinate[]>, holes: List<Coordinate[]>, others: List,
  *          plane: ImagePlane, color: Integer, locked: Boolean]
  */
-Map readShapes(omexml, int roiIdx, GeometryFactory gf) {
+Map readShapes(omexml, int roiIdx, GeometryFactory gf, Set holeShapes = []) {
     def out = [exteriors: [], holes: [], others: [], plane: ImagePlane.getDefaultPlane(),
                color: null, locked: null, text: null]
     int shapeCount = omexml.getShapeCount(roiIdx)
@@ -1086,8 +1103,7 @@ Map readShapes(omexml, int roiIdx, GeometryFactory gf) {
                 def coords = parsePoints(omexml.getPolygonPoints(roiIdx, s))
                 if (coords.length < 3) break
                 if (at) coords = coords.collect { at.transform(it, new Coordinate()) } as Coordinate[]
-                // The push script marks interior rings with ".hole." in the Shape ID
-                if ((omexml.getPolygonID(roiIdx, s) ?: "").contains(".hole.")) out.holes << coords
+                if (s in holeShapes) out.holes << coords
                 else out.exteriors << coords
                 break
 
@@ -1166,11 +1182,13 @@ Geometry buildAreaGeometry(List exteriors, List holes, GeometryFactory gf) {
         return c
     }
     def holeRings = holes.collect { gf.createLinearRing(close(it)) }
-    def polys = exteriors.collect { ext ->
-        def shell = gf.createLinearRing(close(ext))
-        def shellPoly = gf.createPolygon(shell)
-        def mine = holeRings.findAll { shellPoly.covers(gf.createPolygon(it)) }
-        holeRings.removeAll(mine)
+    def shells = exteriors.collect { gf.createPolygon(gf.createLinearRing(close(it))) }
+    // A hole belongs to the smallest outline around it: an island inside a hole can have its own
+    def owner = holeRings.collect { h -> def hole = gf.createPolygon(h), at = hole.getInteriorPoint()
+        shells.findAll { it.area > hole.area && GeometryFixer.fix(it).covers(at) }.min { it.area } }
+    def polys = shells.collect { shellPoly ->
+        def shell = shellPoly.getExteriorRing()
+        def mine = holeRings.withIndex().findAll { h, i -> owner[i].is(shellPoly) }*.first()
         def poly = mine ? gf.createPolygon(shell, mine as org.locationtech.jts.geom.LinearRing[]) : shellPoly
         // Not buffer(0): on an outline that crosses itself it drops whole loops
         poly.isValid() ? poly : GeometryFixer.fix(poly)
@@ -1179,32 +1197,17 @@ Geometry buildAreaGeometry(List exteriors, List holes, GeometryFactory gf) {
     return geom.isValid() ? geom : GeometryFixer.fix(geom)
 }
 
-/**
- * An "Exclude" ROI is either a polygon's hole, split off by the push script for Pageant
- * (ADR-017), or a region of its own, kept as an object with class Exclude (ADR-030). Only the
- * push script writes qupath:* pairs, and it gives a hole the class of the polygon it came from.
- */
-boolean isPolygonHole(Map props) {
-    return props.keySet().any { it.toString().startsWith("qupath:") } &&
-        !"Exclude".equalsIgnoreCase(props["qupath:class"] as String)
-}
-
-/**
- * Cuts holes out of the polygon they came from. Nothing links the two, so a hole is matched to
- * the polygons that cover its centre, which is only reliable if annotations do not overlap.
- */
-Geometry subtractHoles(Geometry geom, List holes) {
-    def result = geom
-    holes.each { if (result.covers(it.getInteriorPoint())) result = result.difference(it) }
-    return result
-}
-
-/** Builds an annotation or detection from the restored qupath:* MapAnnotation pairs. */
+/** Builds an annotation or detection, from the push script's qupath:* pairs if there are any. */
 PathObject makeObject(roi, Map props, String roiName, Integer color, Boolean locked,
                       String shapeText = null) {
     if (roi == null || roi.isEmpty()) return null
 
-    def className = props["qupath:class"] ?: props["class"]
+    // Trust the description for class and name, unless someone has changed them in OMERO since
+    boolean uploaded = props["qupath:link"] != null
+    boolean sameName = uploaded && (roiName ?: "") == props["qupath:roi-name"]
+    boolean sameText = uploaded && (shapeText ?: "") == props["qupath:text"]
+    def className = sameName ? props["qupath:class"] : null
+    if (sameName) roiName = null
     if (className == null && "Exclude".equalsIgnoreCase(roiName))
         className = "Exclude"   // one spelling, so it is one class
     if (className == null && roiName != null
@@ -1219,10 +1222,10 @@ PathObject makeObject(roi, Map props, String roiName, Integer color, Boolean loc
         PathObjects.createDetectionObject(roi, pathClass) :
         PathObjects.createAnnotationObject(roi, pathClass)
 
-    // Name: the qupath:name pair if the push script wrote one, else the shape's own
-    // Text — that is where a PathViewer label such as "Hotspot1" lives.
-    if (props["qupath:name"]) obj.setName(props["qupath:name"] as String)
-    else if (shapeText) obj.setName(shapeText)
+    // Name: from the push script, else the shape's own Text — that is where a PathViewer
+    // label such as "Hotspot1" lives
+    def name = sameText ? props["qupath:name"] : shapeText
+    if (name) obj.setName(name as String)
     if (pathClass == null && color != null) obj.setColor(color)
     if (locked != null) obj.setLocked(locked)
     props.each { k, v ->

@@ -18,7 +18,8 @@ To run a script, drag it into the QuPath window and click **Run**.
 - The first run downloads `ome-omero-roitool` (~77 MB) and a Java runtime (~50 MB) into the
   QuPath user directory. Later runs reuse them.
 - Log in with your OMERO username and password. The password is never saved; a session key is,
-  and it is reused until it expires (by default after about 10 minutes idle).
+  and it is reused until it expires. The script asks for the longest idle time the server allows,
+  by default 100 minutes; the log says how long you got. If that fails, it is about 10 minutes.
 - Always enter the OMERO **web** host. If the server uses a different host for ICE, the script
   asks for it once and remembers it.
 - One server is remembered at a time.
@@ -31,6 +32,11 @@ To run a script, drag it into the QuPath window and click **Run**.
 
 Polygon holes are written as separate `Exclude` ROIs, which Pageant understands. Set
 `HOLE_MODE = "union"` at the top of the script to keep them inside the object's own ROI.
+
+**Uploading only ever adds.** If you download, edit and upload again, delete the old ROIs in OMERO,
+or the next download returns both copies.
+
+Not uploaded: measurements, and which object is inside which.
 
 ## Download into the open image
 
@@ -66,15 +72,15 @@ Then check the result (see [Command line](#command-line)).
 | In OMERO | In QuPath |
 | --- | --- |
 | ROI named `Exclude` | Its own object, with class `Exclude`. The regions under it are not changed |
-| Polygon hole, from an upload | Put back into its polygon |
+| Polygon hole, from an upload | Put back into its polygon. Uploads made before 2026-12-22 lack the information, so their holes come back as `Exclude` objects |
 | ROI name | Class, except `Annotation`, PathViewer's default (see `GENERIC_ROI_NAMES`) |
 | Label on the shape | Object name |
 | Several polygons in one ROI | One object |
 | Rotated rectangle or ellipse | Polygon |
 | Outline that crosses itself | Every loop is kept |
 | Zero-size shape (stray click) | Dropped |
-| Class, name and metadata from an upload | Restored |
-| Cells | Plain detections, without the nucleus |
+| Class, name and metadata from an upload | Restored. A ROI name or label changed in OMERO since then wins |
+| Cells | Two plain detections, "cell boundary" and "cell nucleus" |
 | Masks | Not supported |
 
 Whatever reads the GeoJSON has to apply the Excludes. To match Pageant, leave out every cell whose
@@ -116,11 +122,12 @@ These settings are at the top of both scripts.
 
 ## For developers
 
-After changing a script, run both self-tests (no OMERO or image needed). After changing a block
+After changing a script, run both self-tests and the round-trip check (no OMERO or image needed). After changing a block
 marked `SHARED`, copy it to the other script and run `check_shared.py`.
 
 ```
 QuPath script pull_rois_from_omero.groovy -a --selftest
 QuPath script send_rois_to_omero.groovy -a --selftest
+QuPath script check_roundtrip.groovy -a <folder with the scripts>
 python check_shared.py
 ```

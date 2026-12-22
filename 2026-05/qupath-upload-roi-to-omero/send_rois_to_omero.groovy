@@ -7,7 +7,8 @@
  *   "exclude" — a separate ROI named "Exclude"; Pageant leaves out cells whose centroid
  *               is inside one
  *   "union"   — ".hole." polygon shapes inside the object's own ROI
- * pull_rois_from_omero.groovy reads both back into holes.
+ * pull_rois_from_omero.groovy reads both back into holes. What it needs for that is in each
+ * ROI's description, because OMERO exports drop the other links (ADR-032).
  *
  * What this script does:
  *   1. Downloads and caches ome-omero-roitool (once, ~77MB)
@@ -98,6 +99,9 @@ if (binding.hasVariable('args') && (args as List).contains('--selftest')) {
         int n = addROI(obj.getROI(), obj, 0, ome, new StructuredAnnotations())
         def rois = ome.copyROIList()
         def holes = rois.collect { r -> r.union.copyShapeList().count { it.ID.contains(".hole.") } }
+        def said = rois.collect { new com.google.gson.Gson().fromJson(it.description - "qupath:", Map) }
+        assert said[0]["qupath:class"] == "Stroma" && said[0]["qupath:link"]
+        assert mode == "union" ? said[0]["qupath:hole-shapes"] == "1" : said[1] == ["qupath:hole-of": said[0]["qupath:link"]]
         assert [n, rois*.name, holes] == want : "HOLE_MODE ${mode}: got ${[n, rois*.name, holes]}, want ${want}"
     }
     println "selftest OK"
@@ -474,6 +478,48 @@ def omeroPass = null
 // expired — hence the cached key may be stale even mid-browser-session.
 if (omeroKey) print("Using cached session key for user: ${omeroUser}")
 
+// Exchanges a fresh login for a session with the longest idle time the server allows a user
+// (default 100 min instead of 10). OMERO only allows this right after the password is given, so
+// it cannot be done later from the cached key. Runs as a subprocess: ICE can exit the JVM
+// (ADR-009). Returns the new session key, or null to stay on the normal session (ADR-033).
+def longerSession = { String iceHost, String key, String pass ->
+    def code = File.createTempFile("omero_session_", ".groovy")
+    try {
+        code.setText('''
+            def (host, port, key, pass) = System.in.readLines("UTF-8")
+            try {
+                def client = new omero.client(host, port as int)
+                def sf = client.createSession(key, key)
+                sf.detachOnDestroy()
+                sf.setSecurityPassword(pass)
+                def limit = null
+                try { limit = sf.configService.getConfigValue("omero.sessions.max_user_time_to_idle") } catch (Exception e) {}
+                long idle = limit ? limit as long : 6000000   // OMERO's default limit
+                def now = sf.sessionService.getSession(key)
+                if (idle > now.timeToIdle.value) {
+                    def s = sf.sessionService.createUserSession(now.timeToLive.value, idle, sf.adminService.eventContext.groupName)
+                    println "SESSION ${s.uuid.value} ${(long) (idle / 60000)}"
+                }
+            } catch (Throwable e) { println "FAILED ${e.class.simpleName}" }
+            System.exit(0)
+        ''', "UTF-8")
+        def groovyJar = new File(GroovyObject.protectionDomain.codeSource.location.toURI()).absolutePath
+        def proc = new ProcessBuilder([
+            new File(javaHome.toString(), isWindows ? "bin/java.exe" : "bin/java").absolutePath,
+            "-cp", groovyJar + File.pathSeparator + new File(toolLib, "*").absolutePath,
+            "groovy.ui.GroovyMain", code.absolutePath]*.toString()).redirectErrorStream(true).start()
+        proc.outputStream.withWriter("UTF-8") { it.write([iceHost, OMERO_PORT, key, pass].join("\n") + "\n") }
+        if (!proc.waitFor(30, TimeUnit.SECONDS)) proc.destroyForcibly().waitFor(5, TimeUnit.SECONDS)
+        def out = proc.inputStream.getText("UTF-8")
+        def m = out =~ /SESSION (\S+) (\d+)/
+        if (m.find()) { print("Login stays valid for ${m.group(2)} min of inactivity."); return m.group(1) }
+        print("Could not extend the login (${(out =~ /FAILED \w+/).with { it.find() ? it.group() : 'no answer' }}); it expires after the server's default idle time.")
+    } catch (Exception e) {
+        print("Could not extend the login (${e.class.simpleName}); it expires after the server's default idle time.")
+    } finally { code.delete() }
+    return null
+}
+
 // Prompt if no valid key, then exchange username+password for an ICE session key
 // via the OMERO JSON API login endpoint — so we never need to cache the password
 if (!omeroKey) {
@@ -533,7 +579,8 @@ if (!omeroKey) {
             def sessionMatch = (loginResp.body() =~ /"sessionUuid"\s*:\s*"([a-f0-9\-]{36})"/)
             if (sessionMatch.find()) {
                 omeroKey = sessionMatch.group(1)
-                print("Obtained ICE session key via web login: ${omeroKey}")
+                print("Logged in as ${omeroUser}.")
+                omeroKey = longerSession(omeroIceHost, omeroKey, omeroPass) ?: omeroKey
                 // Cache immediately so the next run skips the password prompt
                 saveCache(omeroIceHost, omeroUser, omeroKey)
                 print("Session key cached.")
@@ -701,7 +748,7 @@ int addROI(qupath.lib.roi.interfaces.ROI roi, PathROIObject path, int index,
     def mapAnnotation = new MapAnnotation()
     mapAnnotation.setID(mapAnnotationID)
     def pairList = new ArrayList<MapPair>()
-    if (path.pathClass != null) pairList.add(new MapPair("qupath:class", path.pathClass.name))
+    if (path.pathClass != null) pairList.add(new MapPair("qupath:class", path.pathClass.toString()))
     if (path.getName()) pairList.add(new MapPair("qupath:name", path.getName()))
     else if (path.isCell()) {
         pairList.add(new MapPair("qupath:name",
@@ -712,6 +759,14 @@ int addROI(qupath.lib.roi.interfaces.ROI roi, PathROIObject path, int index,
     path.retrieveMetadataKeys().each {
         pairList.add(new MapPair("qupath:metadata:" + it, path.retrieveMetadataValue(it).toString()))
     }
+    // `roitool export` drops our IDs and the link between a ROI and its MapAnnotation, but keeps
+    // the description. So that repeats the pairs, plus what ties a hole to its ROI (ADR-032).
+    def link = java.util.UUID.randomUUID().toString()
+    def describe = { Map m -> "qupath:" + new com.google.gson.Gson().toJson(m) }
+    // With the name and text written now, pull can tell when someone changed them in OMERO
+    def described = pairList.collectEntries { [it.name, it.value] } +
+        ["qupath:link": link, "qupath:roi-name": roiName ?: "", "qupath:text": shapeText ?: ""]
+    omeROI.setDescription(describe(described))
     mapAnnotation.setValue(pairList)
 
     def union = new Union()
@@ -734,7 +789,7 @@ int addROI(qupath.lib.roi.interfaces.ROI roi, PathROIObject path, int index,
             union.addShape(shape as Shape); break
 
         case PointsROI:
-            (roi as PointsROI).getPointList().eachWithIndex { pt, i ->
+            roi.getAllPoints().eachWithIndex { pt, i ->
                 def shape = new Point()
                 shape.setID(shapeID + "." + i); shape.setX(pt.x); shape.setY(pt.y)
                 setShapeText(shape, shapeText); setCommonProps(shape, path, roi)
@@ -744,14 +799,14 @@ int addROI(qupath.lib.roi.interfaces.ROI roi, PathROIObject path, int index,
         case PolygonROI:
             def shape = new Polygon()
             shape.setID(shapeID)
-            shape.setPoints(roi.getAllPoints().collect { String.format("%f,%f", it.X, it.Y) }.join(" "))
+            shape.setPoints(roi.getAllPoints().collect { String.format(Locale.US, "%f,%f", it.X, it.Y) }.join(" "))
             setShapeText(shape, shapeText); setCommonProps(shape, path, roi)
             union.addShape(shape); break
 
         case PolylineROI:
             def shape = new Polyline()
             shape.setID(shapeID)
-            shape.setPoints((roi as PolylineROI).getAllPoints().collect { String.format("%f,%f", it.X, it.Y) }.join(" "))
+            shape.setPoints((roi as PolylineROI).getAllPoints().collect { String.format(Locale.US, "%f,%f", it.X, it.Y) }.join(" "))
             setShapeText(shape, shapeText); setCommonProps(shape, path, roi)
             union.addShape(shape as Shape); break
 
@@ -773,6 +828,7 @@ int addROI(qupath.lib.roi.interfaces.ROI roi, PathROIObject path, int index,
 
             // "union": holes ride along as ".hole." shapes of this ROI. "exclude": they
             // go to a separate Exclude ROI that Pageant subtracts (ADR-017).
+            def holeAt = []   // positions of hole shapes inside this ROI, "union" mode
             def holeUnion = HOLE_MODE == "exclude" ? new Union() : union
 
             polys.eachWithIndex { poly, pi ->
@@ -780,7 +836,7 @@ int addROI(qupath.lib.roi.interfaces.ROI roi, PathROIObject path, int index,
                 if (!coords) return
                 def shape = new Polygon()
                 shape.setID(pi == 0 ? shapeID : "${shapeID}.${pi}")
-                shape.setPoints(coords.collect { String.format("%f,%f", it.x, it.y) }.join(" "))
+                shape.setPoints(coords.collect { String.format(Locale.US, "%f,%f", it.x, it.y) }.join(" "))
                 setShapeText(shape, shapeText); setCommonProps(shape, path, roi)
                 union.addShape(shape)
                 if (poly.respondsTo("getNumInteriorRing")) {
@@ -788,13 +844,15 @@ int addROI(qupath.lib.roi.interfaces.ROI roi, PathROIObject path, int index,
                         def holeShape = new Polygon()
                         holeShape.setID("${shapeID}.hole.${pi}.${hi}")
                         holeShape.setPoints(poly.getInteriorRingN(hi).coordinates
-                            .collect { String.format("%f,%f", it.x, it.y) }.join(" "))
+                            .collect { String.format(Locale.US, "%f,%f", it.x, it.y) }.join(" "))
                         setShapeText(holeShape, shapeText); setCommonProps(holeShape, path, roi)
+                        if (holeUnion.is(union)) holeAt << union.sizeOfShapeList()
                         holeUnion.addShape(holeShape)
                     }
                 }
             }
 
+            if (holeAt) omeROI.setDescription(describe(described + ["qupath:hole-shapes": holeAt.join(",")]))
             if (holeUnion.is(union) || holeUnion.sizeOfShapeList() == 0) break
 
             // Emit the exterior ROI, then the Exclude ROI for its interior rings
@@ -806,6 +864,7 @@ int addROI(qupath.lib.roi.interfaces.ROI roi, PathROIObject path, int index,
             def excludeROI = new ROI()
             excludeROI.setID("ROI-${index}-exclude")
             excludeROI.setName("Exclude")
+            excludeROI.setDescription(describe(["qupath:hole-of": link]))
             def excludeAnnotation = new MapAnnotation()
             excludeAnnotation.setID("MapAnnotation-${index}-exclude")
             excludeAnnotation.setValue(new ArrayList<MapPair>(pairList))

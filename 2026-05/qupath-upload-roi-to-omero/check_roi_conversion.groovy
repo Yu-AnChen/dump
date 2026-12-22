@@ -69,19 +69,20 @@ Map checkPair(File xmlFile, File geojsonFile) {
 
     // ── Expected objects, grouped as the converter is documented to (ADR-020) ──
     def expected = []      // [label, geometry, isExclude]
-    def merged = []        // per-ROI polygon unions, which polygon holes are cut from
-    def polygonHoles = []
-    // An Exclude is a polygon's hole if the push script wrote it (qupath:* pairs) for an object
-    // of another class. Any other Exclude is an object of its own (ADR-030).
-    def pushed = ome.StructuredAnnotations.MapAnnotation.findAll { a ->
-        a.Value.M.any { it.@K.text().startsWith("qupath:") } &&
-            !a.Value.M.any { it.@K.text() == "qupath:class" && it.text().equalsIgnoreCase("Exclude") }
-    }.collect { it.@ID.text() }
+    def holesOf = [:].withDefault { [] }   // link → polygon holes the push script split off (ADR-032)
+    def merged = []        // [label, exteriors and rings, isExclude, link]
+    def infoOf = { r -> def d = r.Description.text()
+        d.startsWith("qupath:{") ? new com.google.gson.Gson().fromJson(d.substring(7), Map) : [:] }
+    def links = ome.ROI.collect { infoOf(it)["qupath:link"] } as Set
     int empty = 0          // stray clicks: zero-size shapes, which the converter drops
     ome.ROI.each { roi ->
-        def isExclude = roi.@Name.text().equalsIgnoreCase("Exclude")
-        def isHole = isExclude && roi.AnnotationRef.any { it.@ID.text() in pushed }
-        def exteriors = [], holes = []
+        def info = infoOf(roi)
+        def name = roi.@Name.text()
+        def isHole = info["qupath:hole-of"] && info["qupath:hole-of"] in links && name.equalsIgnoreCase("Exclude")
+        if (info["qupath:hole-of"] && !isHole) info = [:]     // its polygon was deleted in OMERO
+        // The current ROI name wins over the description if it was changed in OMERO
+        def isExclude = (info && name == info["qupath:roi-name"] ? info["qupath:class"] : name)?.equalsIgnoreCase("Exclude") ?: false
+        def exteriors = [], points = []
         roi.Union.children().each { s ->
             def type = s.name()
             if (!GEOMETRY.containsKey(type)) { details << "ROI '${roi.@Name}': unsupported shape ${type}"; return }
@@ -91,17 +92,18 @@ Map checkPair(File xmlFile, File geojsonFile) {
                 .each { details << "unhandled element ${type}/${it}" }
             def g = transformed(shapeGeometry(s, type, gf), s.Transform)
             if (type != "Point" && (g.isEmpty() || g.getLength() == 0)) { empty++; return }
-            if (type == "Polygon") (s.@ID.text().contains(".hole.") && !isExclude ? holes : exteriors) << g
-            else if (!isHole) expected << ["${roi.@Name} ${type}", g, isExclude]
+            if (type == "Polygon") exteriors << g
+            else if (type == "Point" && info) points << g   // an upload keeps its points together
+            else expected << ["${roi.@Name} ${type}", g, isExclude]
         }
-        if (!exteriors) return
-        def area = gf.buildGeometry(exteriors).union()
-        holes.each { area = area.difference(it) }
-        if (isHole) polygonHoles << area else merged << ["${roi.@Name} Polygon", area, isExclude]
+        if (points) expected << ["${roi.@Name} Points", gf.buildGeometry(points), isExclude]
+        if (isHole) holesOf[info["qupath:hole-of"]].addAll(exteriors)
+        else if (exteriors) merged << ["${roi.@Name} Polygon", exteriors, isExclude, info["qupath:link"]]
     }
-    merged.each { m ->
-        polygonHoles.each { if (m[1].covers(it.getInteriorPoint())) m[1] = m[1].difference(it) }
-        if (!m[1].isEmpty()) expected << m
+    merged.each { label, rings, isExclude, link ->
+        // Rings of an uploaded object nest without crossing, so even-odd gives holes and islands
+        def area = link ? (rings + holesOf[link]).inject { a, b -> a.symDifference(b) } : gf.buildGeometry(rings).union()
+        if (!area.isEmpty()) expected << [label, area, isExclude]
     }
 
     // ── Match against the GeoJSON features ──

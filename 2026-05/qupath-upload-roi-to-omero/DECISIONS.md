@@ -11,11 +11,13 @@ decision changes, add a new one and update the old one's status.
 - **Running roitool:** as a separate process with a downloaded Java (ADR-009, 010, 026), stopped early on
   a fatal error or after a total time limit (ADR-016, 021).
 - **Login:** through the web API. The session key is cached for one server; the password is never saved or
-  put on a command line (ADR-012, 022, 028). The ICE host can differ from the web host (ADR-015, 024).
+  put on a command line (ADR-012, 022, 028). The session is extended to the server's limit (ADR-033). The ICE host can differ from the web host (ADR-015, 024).
 - **Push:** class → ROI name, object name → shape text (ADR-014); holes → `Exclude` ROIs (ADR-017).
+  What pull needs to undo this is in each ROI's description (ADR-032).
 - **Pull:** one object per ROI (ADR-020), with rotations applied (ADR-025) and self-crossing outlines
   repaired (ADR-031). Excludes keep their own class; holes go back into their polygon (ADR-030). Works on the open image or a batch (ADR-029).
-- **Checks:** `--selftest` in both scripts, `check_roi_conversion.groovy` for pulled files (ADR-025), and
+- **Checks:** `--selftest` in both scripts, `check_roundtrip.groovy` for push → pull (ADR-032),
+  `check_roi_conversion.groovy` for pulled files (ADR-025), and
   `check_shared.py` for the code both scripts share (ADR-023).
 
 ## Index
@@ -44,6 +46,8 @@ decision changes, add a new one and update the old one's status.
 - 029 · Batch pull built into the pull script
 - 030 · Excludes keep their own class; only polygon holes are cut out
 - 031 · Outlines that cross themselves keep every loop
+- 032 · The ROI description carries what pull needs from push
+- 033 · Ask for the longest session the server allows
 
 **Superseded or abandoned**
 
@@ -448,7 +452,8 @@ outline as another filled region. It does leave out every cell whose centroid is
 
 **Decision:**
 Write an object's outline as one ROI and all its holes as a second ROI named `Exclude`, with the same
-MapAnnotation as the object. The hole shapes keep `.hole.` in their Shape IDs.
+MapAnnotation as the object. The hole shapes keep `.hole.` in their Shape IDs, though
+OMERO replaces those (ADR-032).
 
 **Limit:**
 Nothing links an Exclude to its object, so in Pageant a hole also leaves out the cells of any other
@@ -502,13 +507,13 @@ already reads OME-XML into QuPath. It was not reused:
 |---|---|
 | All polygon shapes of one ROI | One object — rings unioned as JTS geometry, then `GeometryTools.geometryToROI` |
 | ROI `Name="Exclude"` | Polygon hole from the push script: cut out of its polygon. Any other: an object with class `Exclude` (ADR-030) |
-| Shape ID containing `.hole.` | Interior ring (base script convention) |
-| MapAnnotation `qupath:class` / `qupath:name` / `qupath:metadata:*` | Class, name, metadata |
-| Shape `Text` | Object name when no `qupath:name` — the inverse of ADR-014 |
-| ROI `Name` | Class when no `qupath:class`, unless the name is generic (below) |
+| Description starting with `qupath:` | Class, name, metadata, and which holes belong to which ROI (ADR-032) |
+| Shape `Text` | Object name, unless it is what push wrote — the inverse of ADR-014 |
+| ROI `Name` | Class, unless it is what push wrote, or generic (below) |
 | `Mask`, `Label` | Skipped with a log line; roitool does not export masks |
 
-**The Exclude asymmetry — bug found in testing:**
+**The Exclude asymmetry — bug found in testing** (history: OMERO replaces Shape IDs, so ADR-032 no
+longer uses them)**:**
 the push script preserves the `.hole.` naming in the Shape IDs *inside* the Exclude ROI.
 A reader that classifies rings by Shape ID therefore files every shape of an Exclude ROI
 as a hole, leaves that ROI with no exterior ring, and drops it silently: holes vanish and
@@ -760,8 +765,8 @@ summary lists both together.
 
 ## ADR-030 · Excludes keep their own class; only polygon holes are cut out
 
-**Status:** Implemented — `isPolygonHole` in `pull_rois_from_omero.groovy`, and in
-`check_roi_conversion.groovy`
+**Status:** Implemented in `pull_rois_from_omero.groovy` and `check_roi_conversion.groovy`. How a hole
+is recognised: ADR-032
 
 **Context:**
 Pull was written to undo the push script's holes (ADR-017), so it cut every ROI named `Exclude` out of
@@ -776,9 +781,8 @@ Excludes were not cut at all, and came back without a class.
 | Hole split off by the push script | Put back into its polygon: it was never an object of its own |
 | Any other | An object with class `Exclude` and its own label; the regions under it are unchanged |
 
-Only the push script writes `qupath:*` pairs, and it gives a hole the class of the polygon it came from.
-An Exclude object that is pushed carries the class `Exclude`, so it is not mistaken for a hole when
-pulled again.
+The first version recognised a hole by its `qupath:*` MapAnnotation. That never worked on a real
+download; see ADR-032.
 
 **Consequence:** whatever reads the result must apply the Excludes. Pageant leaves out cells whose
 centroid is inside one.
@@ -799,3 +803,68 @@ the result.
 A hand-drawn outline can cross itself, like a figure-eight. The usual repair, `buffer(0)`, silently drops
 loops drawn in the opposite direction; in one batch it lost up to 6.2 million px² from a single region.
 JTS's `GeometryFixer` keeps them all. `--selftest` guards this with a bow-tie whose area is known.
+
+---
+
+## ADR-032 · The ROI description carries what pull needs from push
+
+**Status:** Implemented in both scripts, 2026-12-22. Amends ADR-017, ADR-020 and ADR-030
+
+**Context:**
+Pull relied on the `qupath:*` MapAnnotation of each ROI and on `.hole.` in Shape IDs. Neither survives a
+real trip: `roitool export` 0.2.7 writes the MapAnnotations but not which ROI they belong to, because its
+query does not load the links, and it replaces every ID with OMERO's own. Holes came back as separate
+Excludes, detections as annotations, and metadata was lost. The self-test missed it because its XML was
+written by hand, with the link in it.
+
+ROI name, ROI description and shape text do survive.
+
+**Decision:** push writes `qupath:{json}` into the ROI description.
+
+| Key | Use |
+|---|---|
+| the same `qupath:*` pairs as the MapAnnotation | class, name, annotation or detection, metadata |
+| `qupath:link` | a new random ID for each uploaded object |
+| `qupath:hole-of` | on a hole's `Exclude` ROI: the link of the object it belongs to |
+| `qupath:hole-shapes` | `HOLE_MODE = "union"`: which shapes of the ROI are holes |
+| `qupath:roi-name`, `qupath:text` | the name and text push wrote |
+
+- **A change in OMERO wins.** If the ROI name or text no longer matches what push wrote, pull uses the
+  current one.
+- **A hole whose object was deleted** in OMERO comes back as an ordinary Exclude.
+- **Earlier uploads** have no description, so their holes come back as Excludes until uploaded again.
+- The MapAnnotation is still written, for other tools.
+
+Also fixed: point annotations crashed push, which aborted the whole upload; `Tumor: Positive` lost its
+first part; an object with only a name or only a class came back with both; an island inside a hole was
+lost.
+
+**Not solved:** upload only adds, so uploading what was downloaded duplicates it. Pageant still leaves
+out cells on an island inside a hole, and in a hole inside an Exclude.
+
+**Verified:** `check_roundtrip.groovy` runs both scripts' conversion code through three rounds, dropping
+what the export drops. Two rounds through a real server also returned every object unchanged.
+
+---
+
+## ADR-033 · Ask for the longest session the server allows
+
+**Status:** Implemented as `longerSession` in the shared `credentials` block. Amends ADR-012
+
+**Context:**
+The key from the web login expires after 10 min idle (`omero.sessions.timeout`). A user may ask for more,
+up to `omero.sessions.max_user_time_to_idle`, by default 100 min.
+
+**Decision:**
+Right after the web login, open a second session with `createUserSession` at that limit, and cache its key
+instead.
+
+- OMERO only allows this once the password is confirmed (`setSecurityPassword`), so it cannot be done
+  later from the cached key.
+- It runs as a separate process, like roitool, because ICE can close QuPath (ADR-009). QuPath's own Groovy
+  jar runs it; the password goes in on stdin (ADR-022).
+- If anything fails, the normal session is used and the log says so. On a server with a separate ICE host,
+  that includes the very first login, before the ICE host is known.
+- The key is no longer printed to the script log.
+
+**Trade-off:** anyone who can read `.omero_qupath_creds` can use the login for longer.
