@@ -19,6 +19,7 @@ import org.locationtech.jts.algorithm.distance.DiscreteHausdorffDistance
 import org.locationtech.jts.geom.Coordinate
 import org.locationtech.jts.geom.Geometry
 import org.locationtech.jts.geom.util.AffineTransformation
+import org.locationtech.jts.geom.util.GeometryFixer
 import org.locationtech.jts.util.GeometricShapeFactory
 import qupath.lib.io.PathIO
 import qupath.lib.roi.GeometryTools
@@ -51,7 +52,9 @@ int failed = 0, skipped = 0
 xmls.each { xml ->
     def geojson = new File(xml.parentFile, xml.name.replaceAll(/\.ome\.xml$/, ".geojson"))
     if (!geojson.exists()) { skipped++; println "SKIP  ${xml.name}: no ${geojson.name}"; return }
-    def problems = checkPair(xml, geojson)
+    def problems
+    try { problems = checkPair(xml, geojson) }
+    catch (Exception e) { problems = [ok: false, summary: "check crashed", details: [e.toString()]] }
     if (problems.ok) println "OK    ${xml.name}: ${problems.summary}"
     else { failed++; println "FAIL  ${xml.name}: ${problems.summary}"; problems.details.each { println "        ${it}" } }
 }
@@ -68,6 +71,7 @@ Map checkPair(File xmlFile, File geojsonFile) {
     def expected = []      // [label, geometry]
     def merged = []        // per-ROI polygon unions, which Exclude ROIs subtract from
     def excludes = []
+    int empty = 0          // stray clicks: zero-size shapes, which the converter drops
     ome.ROI.each { roi ->
         def isExclude = roi.@Name.text().equalsIgnoreCase("Exclude")
         def exteriors = [], holes = []
@@ -79,8 +83,11 @@ Map checkPair(File xmlFile, File geojsonFile) {
             s.children()*.name().findAll { !(it in APPLIED_ELEMENTS) && !(it in IGNORED_ELEMENTS) }
                 .each { details << "unhandled element ${type}/${it}" }
             def g = transformed(shapeGeometry(s, type, gf), s.Transform)
+            if (type != "Point" && (g.isEmpty() || g.getLength() == 0)) { empty++; return }
             if (type == "Polygon") (s.@ID.text().contains(".hole.") && !isExclude ? holes : exteriors) << g
-            else if (!isExclude) expected << ["${roi.@Name} ${type}", g]
+            else if (g.getDimension() < 2) { if (!isExclude) expected << ["${roi.@Name} ${type}", g] }
+            else if (isExclude) excludes << g
+            else merged << ["${roi.@Name} ${type}", g]
         }
         if (!exteriors) return
         def area = gf.buildGeometry(exteriors).union()
@@ -89,7 +96,7 @@ Map checkPair(File xmlFile, File geojsonFile) {
     }
     merged.each { m ->
         excludes.each { ex -> if (m[1].covers(ex.getInteriorPoint())) m[1] = m[1].difference(ex) }
-        expected << m
+        if (!m[1].isEmpty()) expected << m
     }
 
     // ── Match against the GeoJSON features ──
@@ -99,14 +106,23 @@ Map checkPair(File xmlFile, File geojsonFile) {
     double worst = 0
     expected.each { label, Geometry g ->
         if (!actual) return
-        def best = actual.min { DiscreteHausdorffDistance.distance(g, it, 0.05) }
+        // Pair by bounding box (cheap), then measure the outline; a wrong pair can only fail
+        def box = { Geometry a -> def e = a.getEnvelopeInternal(); [e.minX, e.minY, e.maxX, e.maxY] }
+        def want = box(g)
+        def best = actual.min { [want, box(it)].transpose().sum { a, b -> Math.abs(a - b) } }
         double d = DiscreteHausdorffDistance.distance(g, best, 0.05)
+        // Curves are polygonised differently here and in QuPath, and where an Exclude grazes
+        // one, a hairline sliver can sit far from any other outline. Accept a difference that
+        // is nowhere thicker than twice the tolerance; a real missing region is thicker.
+        if (d > TOLERANCE_PX && g.getDimension() == 2 && best.getDimension() == 2 &&
+                g.symDifference(best).buffer(-TOLERANCE_PX).isEmpty()) d = TOLERANCE_PX
         worst = Math.max(worst, d)
         if (d > TOLERANCE_PX) details << "${label}: nearest GeoJSON feature is ${String.format('%.1f', d)} px off"
         actual.remove(best)
     }
     return [ok: details.isEmpty(), details: details.unique(),
             summary: "${expected.size()} object(s), max deviation ${String.format('%.2f', worst)} px" +
+                     (empty ? ", ${empty} zero-size shape(s) ignored" : "") +
                      (details ? ", ${details.size()} problem(s)" : "")]
 }
 
@@ -126,7 +142,8 @@ Geometry shapeGeometry(s, String type, gf) {
         case "Polygon":
             def c = pts()
             if (!c.first().equals2D(c.last())) c << new Coordinate(c.first())
-            return gf.createPolygon(c as Coordinate[])
+            // A hand-drawn outline can cross itself; repair it, keeping every enclosed part
+            return GeometryFixer.fix(gf.createPolygon(c as Coordinate[]))
         case "Polyline": return gf.createLineString(pts() as Coordinate[])
         case "Line":     return gf.createLineString([new Coordinate(n("X1"), n("Y1")), new Coordinate(n("X2"), n("Y2"))] as Coordinate[])
         case "Point":    return gf.createPoint(new Coordinate(n("X"), n("Y")))

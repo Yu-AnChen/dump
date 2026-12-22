@@ -77,6 +77,7 @@ import org.locationtech.jts.geom.Coordinate
 import org.locationtech.jts.geom.Geometry
 import org.locationtech.jts.geom.GeometryFactory
 import org.locationtech.jts.geom.util.AffineTransformation
+import org.locationtech.jts.geom.util.GeometryFixer
 import qupath.lib.common.ColorTools
 import qupath.lib.geom.Point2
 import qupath.lib.gui.prefs.PathPrefs
@@ -108,6 +109,12 @@ if (scriptArgs.contains('--selftest')) {
     // Interior rings carried inside one ROI (base-script convention) also survive
     assert buildAreaGeometry([square(0, 0, 100, 100)], [square(25, 25, 75, 75)], gf).area == 7500d
 
+    // A hand-drawn outline that crosses itself keeps both loops: a bow-tie of two
+    // triangles, 100 and 25 px². buffer(0) would silently drop the smaller one.
+    def bowtie = [[0, 0], [20, 0], [5, 15], [15, 15]].collect { new Coordinate(it[0] as double, it[1] as double) } as Coordinate[]
+    assert Math.abs(buildAreaGeometry([bowtie], [], gf).area - 125d) < 1e-6 :
+        "self-crossing outline lost a loop, area ${buildAreaGeometry([bowtie], [], gf).area}"
+
     // End-to-end: the exact OME-XML shape the Pageant push script emits, including the
     // ".hole." Shape IDs it keeps inside an Exclude ROI. Regression guard: those rings
     // are the Exclude's own exteriors, not holes of it.
@@ -131,6 +138,16 @@ if (scriptArgs.contains('--selftest')) {
       <Rectangle ID="Shape:2:0" X="0" Y="0" Width="10" Height="20" TheZ="0" TheT="0" Text="rot">
         <Transform A00="0" A01="-1" A02="100" A10="1" A11="0" A12="0"/>
       </Rectangle>
+    </Union>
+  </ROI>
+  <ROI ID="ROI-3" Name="Include">
+    <Union>
+      <Rectangle ID="Shape:3:0" X="200" Y="200" Width="100" Height="100" TheZ="0" TheT="0" Text="core"/>
+    </Union>
+  </ROI>
+  <ROI ID="ROI-4" Name="Exclude">
+    <Union>
+      <Rectangle ID="Shape:4:0" X="225" Y="225" Width="50" Height="50" TheZ="0" TheT="0" Text="Exclude"/>
     </Union>
   </ROI>
   <ROI ID="ROI-0-exclude" Name="Exclude">
@@ -160,8 +177,8 @@ if (scriptArgs.contains('--selftest')) {
     xml.text = xml.text.replaceAll(/(?s)<StructuredAnnotations>.*<\/StructuredAnnotations>/, "")
     int nBare = importOmeXml(xml, new qupath.lib.objects.hierarchy.PathObjectHierarchy())
     xml.delete()
-    assert nBare == 3 : "expected 3 objects without StructuredAnnotations, got ${nBare}"
-    assert n == 3 : "expected 3 objects (merged exterior + 1 point + 1 rotated rect), got ${n}"
+    assert nBare == 4 : "expected 4 objects without StructuredAnnotations, got ${nBare}"
+    assert n == 4 : "expected 4 objects (merged exterior, point, rotated rect, core), got ${n}"
     def all = h.getAllObjects(false).findAll { it.hasROI() }
     def obj = all.find { it.getName() == "region A" }
     def g = obj.getROI().getGeometry()
@@ -179,6 +196,10 @@ if (scriptArgs.contains('--selftest')) {
     assert pt != null            : "point object missing"
     assert pt.pathClass == null  : "generic ROI name leaked into a class: ${pt.pathClass?.name}"
     assert pt.getName() == "dot 1" : "shape Text must become the name, got ${pt.getName()}"
+
+    // A rectangle Exclude is cut out of a rectangle Include, and is not an object itself
+    def core = all.find { it.getName() == "core" }
+    assert core?.getROI()?.getArea() == 7500d : "rectangle Exclude not cut, area ${core?.getROI()?.getArea()}"
 
     // Shape Transform: x' = A00*x + A01*y + A02, y' = A10*x + A11*y + A12. A 90° turn
     // plus x+100 maps the 10x20 rect to x in [80,100], y in [0,10]; a transposed
@@ -822,6 +843,9 @@ int importOmeXml(File xmlFile, hierarchy) {
             // exteriors: they describe the region to cut out.
             def rings = parsedShapes.exteriors + parsedShapes.holes
             if (rings) excludes << buildAreaGeometry(rings, [], gf)
+            // PathViewer users also draw Excludes as rectangles and ellipses
+            parsedShapes.others.findAll { it.roi.isArea() }.each { excludes << it.roi.getGeometry() }
+            continue
         } else if (parsedShapes.exteriors) {
             pending << [geom: buildAreaGeometry(parsedShapes.exteriors, parsedShapes.holes, gf),
                         plane: parsedShapes.plane, props: props,
@@ -829,16 +853,21 @@ int importOmeXml(File xmlFile, hierarchy) {
                         text: parsedShapes.text]
         }
 
-        // Non-area shapes map one-to-one onto objects; no hole semantics apply.
+        // Other shapes map one-to-one onto objects. Rectangles and ellipses can have
+        // Excludes cut out of them; lines and points cannot.
         parsedShapes.others.each { s ->
-            objects << makeObject(s.roi, props, roiName, s.color, s.locked, s.text)
+            if (s.roi.isArea())
+                pending << [geom: s.roi.getGeometry(), roi: s.roi, plane: parsedShapes.plane, props: props,
+                            roiName: roiName, color: s.color, locked: s.locked, text: s.text]
+            else objects << makeObject(s.roi, props, roiName, s.color, s.locked, s.text)
         }
     }
 
     // Subtract Exclude geometries from whichever object spatially contains them
     pending.each { p ->
         def geom = subtractExcludes(p.geom, excludes)
-        def roi  = GeometryTools.geometryToROI(geom, p.plane)
+        // Nothing cut: keep the original ROI, so a rectangle stays a rectangle
+        def roi  = p.roi && geom.is(p.geom) ? p.roi : GeometryTools.geometryToROI(geom, p.plane)
         objects << makeObject(roi, p.props, p.roiName, p.color, p.locked, p.text)
     }
 
@@ -982,11 +1011,12 @@ Geometry buildAreaGeometry(List exteriors, List holes, GeometryFactory gf) {
         def shellPoly = gf.createPolygon(shell)
         def mine = holeRings.findAll { shellPoly.covers(gf.createPolygon(it)) }
         holeRings.removeAll(mine)
-        mine ? gf.createPolygon(shell, mine as org.locationtech.jts.geom.LinearRing[])
-             : shellPoly
+        def poly = mine ? gf.createPolygon(shell, mine as org.locationtech.jts.geom.LinearRing[]) : shellPoly
+        // Not buffer(0): on an outline that crosses itself it drops whole loops
+        poly.isValid() ? poly : GeometryFixer.fix(poly)
     }
     def geom = polys.size() == 1 ? polys[0] : GeometryTools.union(polys)
-    return geom.isValid() ? geom : geom.buffer(0)
+    return geom.isValid() ? geom : GeometryFixer.fix(geom)
 }
 
 /**
